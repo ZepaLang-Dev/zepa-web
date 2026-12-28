@@ -1,0 +1,9 @@
+[package]
+name = "zepa-blog-starter"
+version = "0.1.0"
+main = "src/main.zp"
+description = "Django-like Zepa web starter: blog with models, admin, API."
+license = "MIT"
+
+[dependencies]
+web = "0.1.0"

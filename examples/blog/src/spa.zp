@@ -1,0 +1,23 @@
+# Starter SPA action - React/Vue via Inertia protocol + Vite.
+# Run: zepa run src/spa.zp (dispatch demo; serving waits for
+# http_serve, dev proxying executes web_dev_proxy decisions there).
+import "web"
+
+let frontend = web_frontend("react", "src/main.jsx", {"mode": "prod", "version": "v1", "shared": {"auth": {"user": "smith"}, "csrf_token": "demo-token"}})
+# In a real app this map is from_json of public/build/.vite/manifest.json
+# after `vite build`; in dev mode pass {} and run `vite` on :5173.
+let manifest = {"src/main.jsx": {"file": "assets/main-abc123.js", "isEntry": true, "css": ["assets/main-def456.css"], "imports": []}}
+let post_shape = web_shape("posts", [web_field("title", "text", true, false), web_field("body", "text", true, false), web_field("published", "bool", false, false)], ["admin", "api", "form", "spa"], {"hide_from_api": ["published"], "api_where": {"published": true}, "guard": "login"})
+let posts = [{"id": 1, "title": "Hello Zepa", "body": "First post", "published": true}, {"id": 2, "title": "Draft", "body": "secret", "published": false}]
+
+fn spa_home(request):
+    return web_page("Posts/Index", {"posts": web_shape_props(post_shape, posts), "title": "Posts"}, request, frontend, manifest)
+
+let routes = [web_route("GET", "/", "spa-home", spa_home)]
+let first = web_dispatch(routes, [], web_request("GET", "/", "", {}, ""))
+say "GET / (first visit) -> " + str(first["status"])
+say first["body"]
+let visit = web_dispatch(routes, [], web_request("GET", "/", "", {"x-inertia": "true", "x-inertia-version": "v1"}, ""))
+say "GET / (Inertia visit) -> " + visit["body"]
+say "vite config:"
+say web_vite_config(frontend, "http://127.0.0.1:8000")

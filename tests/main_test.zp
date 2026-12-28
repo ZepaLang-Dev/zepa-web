@@ -1,0 +1,330 @@
+import "src/main"
+
+fn home(request):
+    return web_html(web_render("<h1>{{title}}</h1>", {"title": "Hi <b>"}))
+
+fn user_page(request):
+    return web_json_response({"id": request["params"]["id"], "q": request["query"]["tab"]})
+
+let routes = [web_route("GET", "/", "home", home), web_route("GET", "/users/:id", "user", user_page)]
+let r1 = web_dispatch(routes, [], web_request("GET", "/", "", {}, ""))
+assert(r1["status"] == 200, "home status")
+assert(contains(r1["body"], "Hi &lt;b&gt;"), "escaped")
+assert(r1["headers"]["x-frame-options"] == "DENY", "security header")
+let r2 = web_dispatch(routes, [], web_request("GET", "/users/7", "tab=posts", {}, ""))
+assert(contains(r2["body"], "posts"), "query")
+assert(web_dispatch(routes, [], web_request("GET", "/nope", "", {}, ""))["status"] == 404, "404")
+assert(web_dispatch(routes, [], web_request("POST", "/", "", {}, ""))["status"] == 405, "405")
+assert(web_reverse(routes, "user", {"id": 9}) == "/users/9", "reverse")
+
+let fields = [{"name": "email", "type": "email", "required": true, "min": 0, "max": 0}, {"name": "age", "type": "int", "required": true, "min": 1, "max": 150}]
+let ok = web_form_validate(fields, {"email": "a@b.mm", "age": "30"})
+assert(ok["valid"] and ok["cleaned"]["age"] == 30, "form ok")
+assert(not web_form_validate(fields, {"email": "bad", "age": "x"})["valid"], "form bad")
+
+let post = web_model("posts", [web_field("title", "text", true, false), web_field("views", "int", true, false)])
+assert(contains(web_ddl(post), "CREATE TABLE IF NOT EXISTS posts"), "ddl")
+let ins = web_insert(post, {"title": "x'); DROP TABLE posts;--", "views": 3})
+assert(not contains(ins["sql"], "DROP"), "parameterized")
+assert(ins["params"][1] == 3, "params")
+let post2 = web_model("posts", [web_field("title", "text", true, false), web_field("views", "int", true, false), web_field("slug", "text", false, true)])
+let mig = web_migration(post, post2)
+assert(len(mig["statements"]) == 1 and contains(mig["statements"][0], "ADD COLUMN slug"), "migration")
+
+let stored = web_password_hash("secret123", "salt1")
+assert(web_password_verify("secret123", stored), "password ok")
+assert(not web_password_verify("wrong", stored), "password bad")
+let token = web_session_token("key", "smith", 2000)
+assert(web_session_verify("key", token, 1000)["user"] == "smith", "session ok")
+assert(not web_session_verify("key", token, 3000)["valid"], "session expired")
+assert(web_csrf_verify("key", token, web_csrf_token("key", token)), "csrf")
+
+let guard = web_login_required("key", 1000)
+let denied = web_dispatch(routes, [guard], web_request("GET", "/", "", {}, ""))
+assert(denied["status"] == 302, "login redirect")
+let allowed = web_dispatch(routes, [guard], web_request("GET", "/", "", {"cookie": "session=" + token}, ""))
+assert(allowed["status"] == 200, "login allowed")
+
+let admin = web_admin_list_html(post, [{"id": 1, "title": "<x>", "views": 5}])
+assert(contains(admin, "&lt;x&gt;"), "admin escaped")
+# --- v2.1 own screen syntax ---
+let screen = web_screen_render("<h1>@{title}</h1>@for p in posts\n<li>@{loop_index}: @{p.title}</li>\n@endfor", {"title": "Hi <b>", "posts": [{"title": "A"}, {"title": "<B>"}]})
+assert(contains(screen, "Hi &lt;b&gt;"), "screen escaped")
+assert(contains(screen, "0: A") and contains(screen, "1: &lt;B&gt;"), "screen for")
+let branch = "@if post.published\nLIVE\n@else\nDRAFT\n@endif"
+assert(contains(web_screen_render(branch, {"post": {"published": true}}), "LIVE"), "screen if")
+assert(contains(web_screen_render(branch, {"post": {"published": false}}), "DRAFT"), "screen else")
+assert(contains(web_screen_render("@if not post.published\nDRAFT\n@endif", {"post": {"published": false}}), "DRAFT"), "screen not")
+assert(contains(web_screen_render("@raw{html}", {"html": "<b>x</b>"}), "<b>x</b>"), "screen raw")
+assert(contains(web_screen_render("@media print { } @{x}", {"x": "1"}), "@media"), "css untouched")
+let page = "@layout main\n@slot title\nMy Title\n@endslot\n<p>@{body}</p>"
+let layout = "<title>@yield title</title><main>@yield</main>"
+let rendered = web_screen(page, layout, {"body": "Hello <i>"})
+assert(contains(rendered, "<title>My Title</title>"), "layout slot")
+assert(contains(rendered, "<main><p>Hello &lt;i&gt;</p></main>"), "layout yield")
+assert(len(web_template_check("@for x in xs\n@{x}")) == 1, "template check unbalanced")
+assert(len(web_template_check("@{x()}")) == 1, "template check no calls")
+assert(len(web_template_check("@for x in xs\n@{x}\n@endfor")) == 0, "template check ok")
+
+# --- v2.1 field-level expose ---
+let shape = web_shape("posts", [web_field_ex("title", "text", true, false, {"max": 120, "index": true}), web_field("body", "text", true, false), web_field("published", "bool", false, false), web_field_ex("created_at", "text", false, false, {"auto": true})], ["admin", "api", "form"], {"readonly": ["created_at"], "hide_from_api": ["published"], "api_write": ["title", "body"], "guard": "login"})
+let api_row = web_api_view(shape, {"id": 1, "title": "T", "body": "B", "published": false, "created_at": "now"})
+assert(api_row["title"] == "T" and not contains(json(api_row), "published"), "api hides draft flag")
+let filtered = web_write_filter(shape, "api", {"title": "New", "published": true, "created_at": "hack", "id": 99, "evil": "x"})
+assert(filtered["title"] == "New" and len(keys(filtered)) == 1, "write filter mass assignment")
+assert(len(web_editable_fields(shape, "form")) == 3, "form editable excludes readonly")
+assert(len(web_index_ddl(shape)) == 1, "index ddl")
+
+# --- v2.1 per-route guards + typed params ---
+fn create_post(request):
+    return web_json_response({"created": true, "id": request["params"]["id"]})
+let guarded = [web_route_guarded("POST", "/post/:id:int", "create", create_post, [web_token_guard("s3cret")]), web_route("GET", "/post/:id:int", "detail", create_post)]
+let client = web_test_client(guarded, [])
+assert(client("POST", "/post/7", "", {}, "")["status"] == 401, "token guard blocks")
+let created = client("POST", "/post/7", "", {"authorization": "Bearer s3cret"}, "")
+assert(created["status"] == 200 and contains(created["body"], "\"id\":7"), "typed int param")
+assert(client("GET", "/post/abc", "", {}, "")["status"] == 404, "typed param mismatch 404")
+assert(web_reverse(guarded, "detail", {"id": 5}) == "/post/5", "reverse typed")
+fn save_post(request):
+    return web_json_response({"saved": true})
+let csrf_routes = [web_route_guarded("POST", "/save", "save", save_post, [web_csrf_guard("key")])]
+let csrf_client = web_test_client(csrf_routes, [])
+assert(csrf_client("POST", "/save", "", {"cookie": "session=tok"}, "csrf=wrong")["status"] == 403, "csrf blocks")
+assert(csrf_client("POST", "/save", "", {"cookie": "session=tok"}, "csrf=" + web_csrf_token("key", "tok"))["status"] == 200, "csrf passes")
+assert(contains(web_session_cookie("tok", true), "HttpOnly") and contains(web_session_cookie("tok", true), "Secure"), "session cookie")
+
+# --- v2.1 routes/check/test prep ---
+let table = web_routes_table(guarded)
+assert(contains(table[0], "POST /post/:id:int -> create guard [token]"), "routes table")
+let good_check = web_check(guarded, [shape], {"home": "@for p in posts\n@{p.title}\n@endfor"})
+assert(good_check["ok"], "check ok")
+let bad_check = web_check([web_route("GET", "/a/:id:uuid", "a", home), web_route("GET", "/a/:id:uuid", "a", home)], [web_shape("t", [web_field("x", "text", true, false)], ["api", "bogus"], {"readonly": ["nope"]})], {"bad": "@if x\n@{y()}"})
+assert(not bad_check["ok"] and len(bad_check["errors"]) >= 4, "check catches problems")
+
+# --- v2.1 migration tiers + ship gate ---
+let old_shape = web_shape("posts", [web_field_ex("title", "text", false, false, {"max": 120}), web_field("old_col", "text", false, false)], ["api"], {})
+let new_shape = web_shape("posts", [web_field_ex("title", "text", true, false, {"max": 80}), web_field("headline", "text", false, false), web_field_ex("slug", "text", false, false, {"index": true})], ["api"], {})
+let plan = web_migration_plan(old_shape, new_shape)
+assert(len(plan["blocked"]) == 1, "migration drop blocked")
+assert(len(plan["review"]) >= 3, "migration review rename/tighten")
+assert(len(plan["safe"]) >= 1, "migration safe add/index")
+assert(web_ship_check({"debug": false, "password_hash": "argon2id", "schema_lock": true, "secret": "0123456789abcdef"})["ok"], "ship ok")
+assert(not web_ship_check({"debug": true, "password_hash": "sha256", "schema_lock": false, "secret": "x"})["ok"], "ship gate blocks")
+assert(contains(web_api_error(404, "not_found", "Post not found")["body"], "\"code\":\"not_found\""), "api error envelope")
+say "web package: all tests passed"
+
+# --- v2.2 patches ---
+let post_shape = web_shape("posts", [web_field_ex("title", "text", true, false, {"max": 120}), web_field("body", "text", true, false), web_field_ex("body_html", "html", false, false, {"sanitize": true}), web_field("published", "bool", false, false), web_field_ex("author", "ref", true, false, {"ref": "users", "index": true})], ["admin", "api", "form"], {"hide_from_api": ["published"], "api_where": {"published": true}, "api_write": ["title", "body"], "server_set": ["author"], "guard": "login"})
+let public_rows = web_api_rows(post_shape, [{"id": 1, "title": "Live", "body": "B", "published": true, "author": 7}, {"id": 2, "title": "Draft", "body": "secret", "published": false, "author": 7}])
+assert(len(public_rows) == 1 and public_rows[0]["title"] == "Live", "api_where hides draft row")
+assert(not contains(json(public_rows), "secret"), "draft body does not leak")
+let api_sql = web_api_select(post_shape)
+assert(contains(api_sql["sql"], "published = ?") and api_sql["params"][0] == true, "api_where sql bound")
+let created_data = web_create_data(post_shape, "api", {"title": "Hi", "body": "B", "author": 999, "published": true}, {"author": 7})
+assert(created_data["author"] == 7 and len(keys(created_data)) == 3, "server_set author from session not body")
+assert(web_shape_validate(post_shape, {"title": "Hi", "body": "B", "author": "999"})["valid"], "form validation only, author not client field")
+assert(contains(web_ddl(post_shape), "FOREIGN KEY (author) REFERENCES users(id) ON DELETE RESTRICT"), "ref on_delete restrict default")
+let cascade_shape = web_shape("comments", [web_field_ex("post", "ref", true, false, {"ref": "posts", "on_delete": "cascade"})], ["api"], {})
+assert(contains(web_ddl(cascade_shape), "ON DELETE CASCADE"), "ref on_delete cascade explicit")
+assert(contains(web_sanitize_html("<p>ok</p><script>alert(1)</script>"), "<p>ok</p>"), "sanitize keeps safe html")
+assert(not contains(web_sanitize_html("<script>alert(1)</script><b onclick=\"x()\">y</b>"), "script"), "sanitize strips script")
+assert(not contains(web_sanitize_html("<b onclick=\"x()\">y</b>"), "onclick"), "sanitize strips handlers")
+assert(contains(web_screen_render("@raw{body_html}", {"body_html": "<b>ok</b><script>x</script>"}), "<b>ok</b>"), "raw sanitized")
+let raw_check = web_check([], [post_shape], {"ok": "@raw{post.body_html}", "bad": "@raw{post.title}"})
+assert(not raw_check["ok"] and len(raw_check["errors"]) == 1, "raw only html fields")
+assert(len(web_template_check("@for x in xs\n@{x}\n@end")) >= 1, "bare @end rejected")
+let block_page = "@layout main\n@block title\nBlocked\n@endblock\n<p>Body</p>"
+assert(contains(web_screen(block_page, "<title>@yield title</title><main>@yield</main>", {}), "<title>Blocked</title>"), "block/endblock")
+assert(not contains(web_session_cookie_for("tok", "dev"), "Secure"), "dev cookie no Secure")
+assert(contains(web_session_cookie_for("tok", "prod"), "Secure"), "prod cookie Secure")
+assert(contains(web_session_cookie_for("tok", "dev"), "HttpOnly"), "dev cookie HttpOnly")
+let throttle = {"state": {}}
+let attempt = 0
+while attempt < 5:
+    throttle = web_login_throttle(throttle["state"], "smith", false, 1000 + attempt)
+    attempt = attempt + 1
+assert(not throttle["allowed"] and throttle["locked_until"] == 1904, "login throttle locks after 5")
+assert(not web_login_throttle(throttle["state"], "smith", true, 1500)["allowed"], "locked even with correct password")
+assert(web_login_throttle(throttle["state"], "smith", true, 2000)["allowed"], "throttle unlocks after window")
+let cookie_only = web_test_client([web_route_guarded("POST", "/api/posts", "api_create", save_post, [web_token_guard("s3cret")])], [])
+assert(cookie_only("POST", "/api/posts", "", {"cookie": "session=s3cret"}, "")["status"] == 401, "token guard header only, cookie rejected")
+let login_headers = web_test_login_headers("key", "smith", 2000)
+assert(contains(login_headers["cookie"], "session=smith.2000."), "test login helper")
+assert(web_test_csrf_value("key", "smith", 2000) == web_csrf_token("key", web_session_token("key", "smith", 2000)), "test csrf helper")
+assert(web_screen_render_mode("@{missing}", {}, "prod") == "", "missing var prod empty")
+assert(web_argon2_phc_ok(web_argon2_phc("c2FsdA", "aGFzaA")), "argon2 phc format")
+assert(not web_argon2_phc_ok("salt$sha256hash"), "argon2 phc rejects sha256 format")
+say "web v2.2: all tests passed"
+
+# --- SPA: React/Vue/Inertia/Vite integration ---
+let frontend = web_frontend("react", "src/main.jsx", {"mode": "prod", "version": "v42", "shared": {"auth": {"user": "smith"}, "csrf_token": "tok123"}})
+let manifest = {"src/main.jsx": {"file": "assets/main-abc123.js", "src": "src/main.jsx", "isEntry": true, "css": ["assets/main-def456.css"], "imports": ["_vendor-xyz.js"]}, "_vendor-xyz.js": {"file": "assets/vendor-xyz.js", "css": ["assets/vendor-xyz.css"]}}
+let spa_posts = [{"id": 1, "title": "Live <Post>", "body": "B", "published": true, "author": 7}, {"id": 2, "title": "Draft", "body": "secret", "published": false, "author": 7}]
+fn spa_home(request):
+    return web_page("Posts/Index", {"posts": web_shape_props(post_shape, spa_posts), "title": "Posts"}, request, frontend, manifest)
+let spa_routes = [web_route("GET", "/", "spa-home", spa_home)]
+let first_visit = web_dispatch(spa_routes, [], web_request("GET", "/", "", {}, ""))
+assert(first_visit["status"] == 200 and contains(first_visit["body"], "data-page="), "spa first visit html shell")
+assert(contains(first_visit["body"], "/build/assets/main-abc123.js"), "manifest entry js tag")
+assert(contains(first_visit["body"], "/build/assets/main-def456.css"), "manifest css tag")
+assert(contains(first_visit["body"], "modulepreload") and contains(first_visit["body"], "vendor-xyz.js"), "manifest preload chunk")
+assert(contains(first_visit["body"], "&quot;component&quot;:&quot;Posts/Index&quot;"), "data-page escaped json")
+assert(not contains(first_visit["body"], "secret"), "draft row not in spa props")
+assert(not contains(first_visit["body"], "published"), "hidden field not in spa props")
+let inertia_visit = web_dispatch(spa_routes, [], web_request("GET", "/", "", {"x-inertia": "true", "x-inertia-version": "v42"}, ""))
+assert(inertia_visit["headers"]["x-inertia"] == "true", "inertia json header")
+assert(contains(inertia_visit["body"], "\"component\":\"Posts/Index\""), "inertia component")
+assert(contains(inertia_visit["body"], "\"user\":\"smith\""), "shared props merged")
+assert(contains(inertia_visit["body"], "\"version\":\"v42\""), "inertia version")
+let stale_visit = web_dispatch(spa_routes, [], web_request("GET", "/", "", {"x-inertia": "true", "x-inertia-version": "old"}, ""))
+assert(stale_visit["status"] == 409 and stale_visit["headers"]["x-inertia-location"] == "/", "stale version 409 reload")
+fn load_stats():
+    return {"views": 99}
+let partial = web_page_object("Posts/Index", {"posts": [1], "stats": web_lazy(load_stats)}, web_request("GET", "/", "", {"x-inertia": "true", "x-inertia-partial-component": "Posts/Index", "x-inertia-partial-data": "stats"}, ""), frontend)
+assert(partial["props"]["stats"]["views"] == 99, "lazy prop resolved when requested")
+assert(not contains(json(partial["props"]), "\"posts\""), "partial reload only requested props")
+assert(contains(json(partial["props"]), "\"errors\"") == false, "no phantom errors prop")
+let with_errors = web_page_object("Posts/Create", web_with_errors({"old": {"title": "x"}}, {"title": "required"}), web_request("GET", "/create", "", {"x-inertia": "true", "x-inertia-partial-component": "Posts/Create", "x-inertia-partial-data": "old"}, ""), frontend)
+assert(with_errors["props"]["errors"]["title"] == "required", "errors survive partial filter")
+let dev_frontend = web_frontend("vue", "src/main.ts", {"mode": "dev"})
+let dev_tags = web_asset_tags(dev_frontend, {})
+assert(contains(dev_tags, "http://127.0.0.1:5173/@vite/client"), "dev vite client tag")
+assert(contains(dev_tags, "http://127.0.0.1:5173/src/main.ts"), "dev entry tag")
+let react_dev_tags = web_asset_tags(web_frontend("react", "src/main.jsx", {"mode": "dev"}), {})
+assert(contains(react_dev_tags, "@react-refresh"), "react refresh preamble")
+assert(web_dev_proxy(web_request("GET", "/@vite/client", "", {}, ""), dev_frontend)["proxy"], "proxy vite client")
+assert(web_dev_proxy(web_request("GET", "/src/main.ts", "", {}, ""), dev_frontend)["target"] == "http://127.0.0.1:5173/src/main.ts", "proxy entry target")
+assert(web_dev_proxy(web_request("GET", "/", "", {"upgrade": "websocket"}, ""), dev_frontend)["proxy"] == false, "page route stays with zepa")
+assert(web_dev_proxy(web_request("GET", "/api/v1/posts", "", {}, ""), dev_frontend)["proxy"] == false, "api stays with zepa")
+assert(web_dev_proxy(web_request("GET", "/@vite/client", "", {}, ""), frontend)["proxy"] == false, "no proxy in prod")
+let vite_cfg = web_vite_config(frontend, "http://127.0.0.1:8000")
+assert(contains(vite_cfg, "@vitejs/plugin-react") and contains(vite_cfg, "manifest: true"), "vite config react+manifest")
+assert(contains(vite_cfg, "'/api': 'http://127.0.0.1:8000'"), "vite config api proxy")
+assert(contains(web_vite_config(dev_frontend, "http://127.0.0.1:8000"), "@vitejs/plugin-vue"), "vite config vue")
+assert(web_frontend_check(frontend, manifest)["ok"], "frontend check ok")
+assert(not web_frontend_check(web_frontend("angular", "", {"mode": "prod"}), {})["ok"], "frontend check catches bad config")
+assert(web_page_redirect(web_request("DELETE", "/posts/1", "", {"x-inertia": "true"}, ""), "/")["status"] == 303, "inertia delete redirect 303")
+assert(web_page_redirect(web_request("POST", "/posts", "", {}, ""), "/")["status"] == 302, "post redirect 302")
+let spa_shape = web_shape("posts", [web_field("title", "text", true, false), web_field("published", "bool", false, false)], ["spa"], {"hide_from_api": ["published"], "api_where": {"published": true}})
+assert(web_check([], [spa_shape], {})["ok"], "spa expose surface valid")
+assert(len(web_shape_props(spa_shape, spa_posts)) == 1, "spa props draft filtered")
+say "web spa/inertia/vite: all tests passed"
+
+# --- v2.3 freeze patches ---
+# 1. auto CRUD conflict is a check error; custom path is fine
+let conflict = web_check([web_route("POST", "/api/v1/posts", "create_api", save_post)], [post_shape], {})
+assert(not conflict["ok"] and contains(conflict["errors"][0], "auto CRUD"), "manual route conflicts with auto CRUD")
+let custom_api = web_check([web_route_guarded("POST", "/api/v1/posts/:id:int/publish", "publish_api", save_post, [web_token_guard("s3cret")]), web_route_guarded("POST", "/post", "create_post", save_post, [web_login_guard("key", 1000), web_csrf_guard("key")])], [post_shape], {})
+assert(custom_api["ok"], "custom api action path ok")
+assert(len(web_auto_route_specs(post_shape)) == 3, "auto route specs")
+assert(len(web_auto_route_specs(spa_shape)) == 0, "no api expose, no auto routes")
+assert(contains(join(web_routes_table_all([], [post_shape]), " "), "(auto)"), "routes table lists auto after manual")
+
+# 2. allowlist sanitizer (blocklist bypasses die)
+assert(web_sanitize_html("<p>ok <b>bold</b></p>") == "<p>ok <b>bold</b></p>", "sanitize keeps allowlisted")
+assert(not contains(web_sanitize_html("<svg><a xlink:href=\"javascript:alert(1)\">x</a></svg>"), "svg"), "sanitize drops svg block")
+assert(not contains(web_sanitize_html("<math><mi//xlink:href=\"data:x,<script>alert(4)</script>\">"), "script"), "sanitize drops math block")
+assert(web_sanitize_html("<img src=x onerror=alert(1)>after") == "after", "sanitize strips img + onerror")
+assert(not contains(web_sanitize_html("<a href=\" java\tscript:alert(1)\">x</a>"), "href"), "sanitize blocks smuggled javascript href")
+assert(contains(web_sanitize_html("<a href=\"https://example.com\" onclick=\"x()\">x</a>"), "href=\"https://example.com\""), "sanitize keeps https href")
+assert(not contains(web_sanitize_html("<a href=\"https://example.com\" onclick=\"x()\">x</a>"), "onclick"), "sanitize drops onclick attr")
+assert(contains(web_sanitize_html("<a href=\"/post/1\">x</a>"), "href=\"/post/1\""), "sanitize keeps relative href")
+assert(not contains(web_sanitize_html("<a href=\"//evil.example\">x</a>"), "href"), "sanitize blocks protocol-relative href")
+assert(contains(web_sanitize_html("<code class=\"language-zepa\">x</code>"), "class=\"language-zepa\""), "sanitize keeps code class")
+assert(not contains(web_sanitize_html("<p style=\"color:red\" id=\"x\">y</p>"), "style"), "sanitize drops style/id attrs")
+assert(web_sanitize_html("a < b and c > d") == "a &lt; b and c > d", "sanitize escapes stray <")
+assert(not contains(web_sanitize_html("<div><p>hi</p></div>"), "div"), "sanitize strips div keeps text")
+assert(web_sanitize_html("<script>alert(1)</script>ok") == "ok", "sanitize drops script contents")
+
+# 3. static serving core (http_serve v1 scope)
+let public_files = {"/css/app.css": "body{}", "/build/assets/main-abc12345.js": "console.log(1)", "/index.html": "<h1>hi</h1>"}
+let static_css = web_static_serve(web_request("GET", "/css/app.css", "", {}, ""), public_files)
+assert(static_css["status"] == 200 and contains(static_css["headers"]["content-type"], "text/css"), "static css content type")
+assert(static_css["headers"]["cache-control"] == "public, max-age=3600", "static unhashed cache")
+let static_js = web_static_serve(web_request("GET", "/build/assets/main-abc12345.js", "", {}, ""), public_files)
+assert(contains(static_js["headers"]["cache-control"], "immutable"), "static hashed immutable cache")
+assert(web_static_serve(web_request("GET", "/../secret.txt", "", {}, ""), public_files)["status"] == 404, "static traversal 404")
+assert(web_static_serve(web_request("GET", "/%2e%2e/secret.txt", "", {}, ""), public_files)["status"] == 404, "static encoded traversal 404")
+assert(web_static_serve(web_request("GET", "/css/../../secret", "", {}, ""), public_files)["status"] == 404, "static nested traversal 404")
+assert(web_static_serve(web_request("POST", "/css/app.css", "", {}, ""), public_files)["status"] == 405, "static post 405")
+let etag = static_css["headers"]["etag"]
+assert(web_static_serve(web_request("GET", "/css/app.css", "", {"if-none-match": etag}, ""), public_files)["status"] == 304, "static etag 304")
+assert(web_static_serve(web_request("HEAD", "/css/app.css", "", {}, ""), public_files)["body"] == "", "static head empty body")
+assert(web_content_type("/img/logo.svg") == "image/svg+xml", "static svg type")
+
+# 5. CSRF header (Inertia XHR) + CORS
+let csrf_header_client = web_test_client(csrf_routes, [])
+assert(csrf_header_client("POST", "/save", "", {"cookie": "session=tok", "x-csrf-token": web_csrf_token("key", "tok")}, "")["status"] == 200, "csrf header passes")
+assert(csrf_header_client("POST", "/save", "", {"cookie": "session=tok", "x-csrf-token": "wrong"}, "")["status"] == 403, "csrf header wrong blocks")
+let cors_opts = {"origins": ["https://app.example"], "credentials": true}
+assert(web_cors_check(cors_opts)["ok"], "cors exact origin ok")
+assert(not web_cors_check({"origins": ["*"], "credentials": true})["ok"], "cors star+credentials check error")
+let same_origin = web_cors_decision(web_request("GET", "/api/v1/posts", "", {"origin": "http://127.0.0.1:8000", "host": "127.0.0.1:8000"}, ""), cors_opts)
+assert(same_origin["allowed"] and same_origin["same_origin"], "cors same-origin default")
+let cross_ok = web_cors_decision(web_request("GET", "/api/v1/posts", "", {"origin": "https://app.example", "host": "api.example"}, ""), cors_opts)
+assert(cross_ok["headers"]["access-control-allow-origin"] == "https://app.example", "cors allowlisted origin echoed")
+assert(cross_ok["headers"]["access-control-allow-credentials"] == "true", "cors credentials header")
+let cross_bad = web_cors_decision(web_request("GET", "/api/v1/posts", "", {"origin": "https://evil.example", "host": "api.example"}, ""), cors_opts)
+assert(not cross_bad["allowed"], "cors unlisted origin blocked")
+let star_cred = web_cors_decision(web_request("GET", "/x", "", {"origin": "https://app.example", "host": "api.example"}, ""), {"origins": ["*"], "credentials": true})
+assert(not star_cred["allowed"], "cors star never emitted with credentials")
+let preflight = web_cors_preflight(web_request("OPTIONS", "/api/v1/posts", "", {"origin": "https://app.example", "host": "api.example", "access-control-request-method": "POST"}, ""), cors_opts)
+assert(preflight["status"] == 204 and contains(preflight["headers"]["access-control-allow-headers"], "x-csrf-token"), "cors preflight 204 + csrf header allowed")
+fn cors_home(request):
+    return web_json_response({"ok": true})
+let cors_client = web_test_client([web_route("GET", "/api/v1/posts", "cors-list", cors_home)], [web_cors(cors_opts)])
+let cors_resp = cors_client("GET", "/api/v1/posts", "", {"origin": "https://app.example", "host": "api.example"}, "")
+assert(cors_resp["headers"]["access-control-allow-origin"] == "https://app.example", "cors middleware headers on response")
+assert(cors_client("OPTIONS", "/api/v1/posts", "", {"origin": "https://app.example", "host": "api.example", "access-control-request-method": "POST"}, "")["status"] == 204, "cors middleware preflight before routing")
+assert(cors_client("GET", "/api/v1/posts", "", {"origin": "https://evil.example", "host": "api.example"}, "")["status"] == 403, "cors middleware blocks evil origin")
+
+# 6. server-side sessions: rotate on login, delete on logout, 14d
+let sess = web_session_create("smith", 1000, "0123456789abcdef0123456789abcdef")
+assert(sess["expires_at"] == 1000 + 1209600, "session expiry 14 days")
+assert(sess["id_hash"] == sha256("0123456789abcdef0123456789abcdef") and sess["id_hash"] != sess["id"], "session row stores hash only")
+assert(contains(sess["sql"], "INSERT INTO sessions") and sess["params"][1] == "smith", "session insert bound")
+assert(contains(web_sessions_ddl(), "id_hash TEXT PRIMARY KEY"), "sessions ddl")
+let rotated = web_session_rotate("old-session-id-old-session-id-00", "smith", 2000, "fedcba9876543210fedcba9876543210")
+assert(rotated["id"] != "old-session-id-old-session-id-00" and contains(rotated["delete_sql"], "DELETE FROM sessions"), "login rotates session id")
+assert(contains(web_session_invalidate(sess["id"])["sql"], "DELETE FROM sessions"), "logout invalidates server-side")
+assert(web_session_user_from_row({"user_id": "smith", "expires_at": 5000}, 4000) == "smith", "session row user")
+assert(web_session_user_from_row({"user_id": "smith", "expires_at": 5000}, 6000) == "", "session row expired")
+assert(contains(web_session_id_cookie(sess["id"], "prod"), "Secure") and contains(web_session_id_cookie(sess["id"], "prod"), "Max-Age=1209600"), "session id cookie prod")
+assert(not contains(web_session_id_cookie(sess["id"], "dev"), "Secure"), "session id cookie dev no Secure")
+assert(contains(web_session_logout_cookie("prod"), "Max-Age=0"), "logout cookie clears")
+
+# 7. legacy template warning + quote rule
+assert(len(web_template_warnings("<h1>{{title}}</h1>")) == 1, "legacy {{}} warning")
+assert(len(web_template_warnings("<h1>@{title}</h1>")) == 0, "canonical @{} no warning")
+let legacy_check = web_check([], [], {"old": "<h1>{{title}}</h1>"})
+assert(legacy_check["ok"] and len(legacy_check["warnings"]) == 1, "check warns legacy, not error")
+assert(len(web_template_check("@layout \"main\"\n@{x}")) >= 1, "layout identifier unquoted")
+assert(len(web_template_check("@include partials/nav\n@{x}")) >= 1, "include path quoted")
+assert(len(web_template_check("@include \"partials/nav\"\n@{x}")) == 0, "include quoted ok")
+
+# 8. pagination bounds
+let many_rows = []
+let n = 1
+while n <= 30:
+    many_rows = append(many_rows, {"id": n, "title": "P" + str(n), "body": "B", "published": true, "author": 7})
+    n = n + 1
+let page1 = web_paginate(many_rows, {})
+assert(len(page1["data"]) == 20 and page1["next_cursor"] == "20", "pagination default limit 20")
+let page2 = web_paginate(many_rows, {"cursor": page1["next_cursor"]})
+assert(len(page2["data"]) == 10 and page2["next_cursor"] == "", "pagination cursor second page")
+assert(web_page_limit({"limit": "500"}) == 100, "pagination max 100")
+assert(web_page_limit({"limit": "abc"}) == 20, "pagination bad limit default")
+let api_list = web_api_list(post_shape, many_rows, {"limit": "5"})
+assert(contains(api_list["body"], "\"next_cursor\":\"5\""), "api list cursor envelope")
+let page_sql = web_api_select_page(post_shape, {"cursor": "20", "limit": "500"})
+assert(contains(page_sql["sql"], "id > ?") and contains(page_sql["sql"], "LIMIT ?"), "api page sql cursor+limit bound")
+assert(page_sql["params"][len(page_sql["params"]) - 1] == 101, "api page sql limit max+1 probe")
+assert(web_admin_page(post_shape, many_rows, {})["total"] == 30, "admin page bounded with total")
+
+# 9. shape compiles to orm model (one model, no second declaration)
+let orm_model = web_shape_orm(post_shape, "Post")
+assert(orm_model["table"] == "posts" and orm_model["fields"][0]["primary_key"], "shape orm pk")
+assert(orm_model["relations"][0]["kind"] == "belongs_to" and orm_model["relations"][0]["foreign_key"] == "author", "shape orm relation")
+assert(orm_model["relations"][0]["name"] != "author", "shape orm relation name no field clash")
+assert(orm_model["fields"][3]["kind"] == "text", "shape orm html field is text kind")
+say "web v2.3 freeze: all tests passed"

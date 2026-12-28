@@ -1,0 +1,21 @@
+name: test
+on: [push, pull_request]
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download Zepa 2.13.0
+        run: |
+          curl -sL -o /tmp/zepa.tgz https://github.com/hidecard/zepa/releases/download/v2.13.0/zepa-2.13.0-linux-x86_64.tar.gz
+          echo "ef971e5e2024d5559082932c68af005b3bfd37bea59e990a9c4438c90af71bda  /tmp/zepa.tgz" | sha256sum -c -
+          tar xzf /tmp/zepa.tgz -C /tmp
+      - name: Test + check + fmt
+        run: |
+          /tmp/zepa/bin/zepa test .
+          /tmp/zepa/bin/zepa check src/main.zp
+          /tmp/zepa/bin/zepa fmt --check src/main.zp
+          /tmp/zepa/bin/zepa fmt --check tests/main_test.zp
+      - name: Starter dispatch demo
+        run: |
+          cd starter && /tmp/zepa/bin/zepa run src/main.zp && /tmp/zepa/bin/zepa run src/manage.zp

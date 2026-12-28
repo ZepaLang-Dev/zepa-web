@@ -1,0 +1,2154 @@
+# web 0.1.0 - Django-like batteries-included framework core for Zepa.
+# Pure dispatch core (WSGI-style): request map in, response map out.
+# No socket builtin exists yet, so serving needs the planned
+# http_serve builtin (see DESIGN.md); everything here is testable
+# today and the starter runs handlers through web_dispatch.
+# Flat namespace: exports carry web_ prefix. No permissions.
+# Integrates registry packages by convention: router patterns,
+# template {{key}} escaped rendering, validate-style forms,
+# sqlite parameterized SQL, jwt/hmac auth, cookies/headers maps.
+
+# ---------- routing ----------
+fn web_segments(path):
+    let p = path
+    if starts_with(p, "/"):
+        p = substring(p, 1, len(p))
+    if ends_with(p, "/") and len(p) > 0:
+        p = substring(p, 0, len(p) - 1)
+    if p == "":
+        return []
+    return split(p, "/")
+
+export fn web_route(method, pattern, name, handler):
+    return {"method": method, "pattern": pattern, "name": name, "handler": handler, "guards": []}
+
+# Per-route guards (v2.1): guards run after route match, before the
+# handler, in declared order. CSRF/login/token belong here, not in
+# the global list (a Bearer API POST must not need CSRF). A guard is
+# web_guard(name, fn) or a plain fn(request) -> request|response.
+export fn web_guard(name, check):
+    return {"name": name, "check": check}
+
+export fn web_route_guarded(method, pattern, name, handler, guards):
+    return {"method": method, "pattern": pattern, "name": name, "handler": handler, "guards": guards}
+
+fn web_match_pattern(pattern, path):
+    let wanted = web_segments(pattern)
+    let actual = web_segments(path)
+    if len(wanted) != len(actual):
+        return {"matched": false, "params": {}}
+    let params = {}
+    let i = 0
+    while i < len(wanted):
+        if starts_with(wanted[i], ":"):
+            # Typed param ":id:int" - non-int segment does not match
+            # this route (falls through to 404/other routes), and
+            # the handler receives a real int, not a string.
+            let spec = split(substring(wanted[i], 1, len(wanted[i])), ":")
+            if len(spec) >= 2 and spec[1] == "int":
+                if not web_is_int(actual[i]):
+                    return {"matched": false, "params": {}}
+                params[spec[0]] = web_to_int(actual[i])
+            else:
+                params[spec[0]] = actual[i]
+        elif wanted[i] != actual[i]:
+            return {"matched": false, "params": {}}
+        i = i + 1
+    return {"matched": true, "params": params}
+
+# Returns {matched, name, params, handler, allowed:[methods]}.
+# allowed non-empty + matched false means 405, empty means 404.
+export fn web_match(routes, method, path):
+    let allowed = []
+    for route in routes:
+        let result = web_match_pattern(route["pattern"], path)
+        if result["matched"]:
+            if route["method"] == method:
+                return {"matched": true, "name": route["name"], "params": result["params"], "handler": route["handler"], "allowed": allowed, "guards": route["guards"]}
+            allowed = append(allowed, route["method"])
+    return {"matched": false, "name": "", "params": {}, "handler": "", "allowed": allowed, "guards": []}
+
+export fn web_reverse(routes, name, params):
+    for route in routes:
+        if route["name"] == name:
+            let parts = []
+            for seg in web_segments(route["pattern"]):
+                if starts_with(seg, ":"):
+                    let key = split(substring(seg, 1, len(seg)), ":")[0]
+                    let found = false
+                    for k in keys(params):
+                        if k == key:
+                            parts = append(parts, str(params[k]))
+                            found = true
+                    if not found:
+                        raise "web: missing param " + key
+                else:
+                    parts = append(parts, seg)
+            return "/" + join(parts, "/")
+    raise "web: unknown route " + name
+
+# ---------- request / response ----------
+export fn web_parse_query(query):
+    let out = {}
+    if query == "":
+        return out
+    for pair in split(query, "&"):
+        if pair == "":
+            continue
+        let kv = split(pair, "=")
+        if len(kv) >= 2:
+            out[kv[0]] = url_decode(substring(pair, len(kv[0]) + 1, len(pair)))
+        else:
+            out[kv[0]] = ""
+    return out
+
+export fn web_request(method, path, query, headers, body):
+    let clean = {}
+    for k in keys(headers):
+        clean[lower(trim(k))] = headers[k]
+    return {"method": method, "path": path, "query": web_parse_query(query), "headers": clean, "body": body, "params": {}, "user": ""}
+
+export fn web_form_data(request):
+    return web_parse_query(request["body"])
+
+export fn web_json_data(request):
+    if trim(request["body"]) == "":
+        return {}
+    return from_json(request["body"])
+
+export fn web_response(status, body, content_type):
+    return {"status": status, "body": body, "headers": {"content-type": content_type}}
+
+export fn web_html(body):
+    return web_response(200, body, "text/html; charset=utf-8")
+
+export fn web_json_response(value):
+    return web_response(200, json(value), "application/json")
+
+export fn web_redirect(location):
+    let r = web_response(302, "", "text/html; charset=utf-8")
+    r["headers"]["location"] = location
+    return r
+
+export fn web_not_found():
+    return web_response(404, "Not Found", "text/plain; charset=utf-8")
+
+export fn web_method_not_allowed(allowed):
+    let r = web_response(405, "Method Not Allowed", "text/plain; charset=utf-8")
+    r["headers"]["allow"] = join(allowed, ", ")
+    return r
+
+export fn web_security_headers(response):
+    response["headers"]["x-content-type-options"] = "nosniff"
+    response["headers"]["x-frame-options"] = "DENY"
+    response["headers"]["referrer-policy"] = "same-origin"
+    return response
+
+# Middleware = list of fn(request) -> request or response map with
+# "status". Returning a response short-circuits (Django-style).
+export fn web_dispatch(routes, middleware, request):
+    let req = request
+    for mw in middleware:
+        let out = mw(req)
+        for k in keys(out):
+            if k == "status":
+                return web_security_headers(out)
+        req = out
+    let matched = web_match(routes, req["method"], req["path"])
+    if not matched["matched"]:
+        if len(matched["allowed"]) > 0:
+            return web_security_headers(web_method_not_allowed(matched["allowed"]))
+        return web_security_headers(web_not_found())
+    req["params"] = matched["params"]
+    # Per-route guards (v2.1): after match, before handler.
+    for guard in matched["guards"]:
+        let check = guard
+        let is_named = false
+        for k in keys(guard):
+            if k == "check":
+                is_named = true
+        if is_named:
+            check = guard["check"]
+        let out = check(req)
+        for k in keys(out):
+            if k == "status":
+                return web_security_headers(out)
+        req = out
+    let handler = matched["handler"]
+    let response = web_security_headers(handler(req))
+    # CORS middleware/guard stashes allowed headers on the request;
+    # they belong on the final response, never guessed here.
+    for k in keys(req):
+        if k == "cors_headers":
+            for name in keys(req[k]):
+                response["headers"][name] = req[k][name]
+    return response
+
+# ---------- templates (escaped {{key}}, no code execution) ----------
+export fn web_escape(text):
+    let out = replace(text, "&", "&amp;")
+    out = replace(out, "<", "&lt;")
+    out = replace(out, ">", "&gt;")
+    out = replace(out, "\"", "&quot;")
+    return out
+
+export fn web_render(text, values):
+    let out = text
+    for k in keys(values):
+        out = replace(out, "{{" + k + "}}", web_escape(str(values[k])))
+        out = replace(out, "{{ " + k + " }}", web_escape(str(values[k])))
+    return out
+
+# ---------- forms ----------
+fn web_to_int(text):
+    let sign = 1
+    let i = 0
+    if starts_with(text, "-"):
+        sign = 0 - 1
+        i = 1
+    let n = 0
+    while i < len(text):
+        n = n * 10 + codepoints(substring(text, i, i + 1))[0] - 48
+        i = i + 1
+    return sign * n
+
+fn web_is_int(text):
+    if text == "":
+        return false
+    let i = 0
+    if starts_with(text, "-"):
+        i = 1
+    if i >= len(text):
+        return false
+    while i < len(text):
+        let code = codepoints(substring(text, i, i + 1))[0]
+        if code < 48 or code > 57:
+            return false
+        i = i + 1
+    return true
+
+# fields: [{name, type: text|email|int|bool, required, min, max}]
+# min/max = length bounds for text, value bounds for int (0 = none).
+export fn web_form_validate(fields, data):
+    let errors = {}
+    let cleaned = {}
+    for field in fields:
+        let name = field["name"]
+        let value = ""
+        for k in keys(data):
+            if k == name:
+                value = trim(str(data[k]))
+        if value == "":
+            if field["required"]:
+                errors[name] = "required"
+            continue
+        if field["type"] == "email":
+            if not contains(value, "@") or not contains(value, ".") or contains(value, " "):
+                errors[name] = "invalid email"
+                continue
+        elif field["type"] == "int":
+            if not web_is_int(value):
+                errors[name] = "invalid integer"
+                continue
+            let n = web_to_int(value)
+            if field["min"] != 0 and n < field["min"]:
+                errors[name] = "too small"
+                continue
+            if field["max"] != 0 and n > field["max"]:
+                errors[name] = "too large"
+                continue
+            cleaned[name] = n
+            continue
+        elif field["type"] == "bool":
+            cleaned[name] = value == "true" or value == "on" or value == "1"
+            continue
+        if field["min"] != 0 and len(value) < field["min"]:
+            errors[name] = "too short"
+            continue
+        if field["max"] != 0 and len(value) > field["max"]:
+            errors[name] = "too long"
+            continue
+        cleaned[name] = value
+    return {"valid": len(keys(errors)) == 0, "errors": errors, "cleaned": cleaned}
+
+export fn web_form_html(fields, action, csrf):
+    let out = "<form method=\"post\" action=\"" + web_escape(action) + "\">"
+    out = out + "<input type=\"hidden\" name=\"csrf\" value=\"" + web_escape(csrf) + "\">"
+    for field in fields:
+        let input_type = "text"
+        if field["type"] == "email":
+            input_type = "email"
+        elif field["type"] == "int":
+            input_type = "number"
+        out = out + "<label>" + web_escape(field["name"]) + "<input type=\"" + input_type + "\" name=\"" + web_escape(field["name"]) + "\"></label>"
+    return out + "<button type=\"submit\">Save</button></form>"
+
+# ---------- ORM models / migrations (SQLite dialect) ----------
+fn web_ident_ok(name):
+    if name == "":
+        return false
+    let i = 0
+    while i < len(name):
+        let code = codepoints(substring(name, i, i + 1))[0]
+        let ok = code == 95 or (code >= 48 and code <= 57) or (code >= 65 and code <= 90) or (code >= 97 and code <= 122)
+        if not ok:
+            return false
+        i = i + 1
+    return true
+
+fn web_check_ident(name):
+    if not web_ident_ok(name):
+        raise "web: invalid identifier " + name
+    return name
+
+# field: {name, type: text|int|real|bool, required, unique}
+export fn web_field(name, field_type, required, unique):
+    return {"name": name, "type": field_type, "required": required, "unique": unique}
+
+export fn web_model(table, fields):
+    web_check_ident(table)
+    for field in fields:
+        web_check_ident(field["name"])
+    return {"table": table, "fields": fields}
+
+fn web_sql_type(field_type):
+    if field_type == "int" or field_type == "bool" or field_type == "ref":
+        return "INTEGER"
+    if field_type == "real":
+        return "REAL"
+    return "TEXT"
+
+fn web_column_sql(field):
+    let out = field["name"] + " " + web_sql_type(field["type"])
+    if field["required"]:
+        out = out + " NOT NULL"
+    if field["unique"]:
+        out = out + " UNIQUE"
+    return out
+
+fn web_ref_table(ref):
+    let table = lower(ref)
+    if ends_with(table, "s"):
+        return table
+    return table + "s"
+
+fn web_on_delete_sql(field):
+    let action = "RESTRICT"
+    for k in keys(field):
+        if k == "on_delete":
+            if field[k] == "cascade":
+                action = "CASCADE"
+            elif field[k] == "set_null":
+                action = "SET NULL"
+            elif field[k] == "set_default":
+                action = "SET DEFAULT"
+    return action
+
+export fn web_ddl(model):
+    let cols = ["id INTEGER PRIMARY KEY"]
+    for field in model["fields"]:
+        cols = append(cols, web_column_sql(field))
+    for field in model["fields"]:
+        let ref = ""
+        for k in keys(field):
+            if k == "ref":
+                ref = field[k]
+        if ref != "":
+            cols = append(cols, "FOREIGN KEY (" + field["name"] + ") REFERENCES " + web_ref_table(ref) + "(id) ON DELETE " + web_on_delete_sql(field))
+    return "CREATE TABLE IF NOT EXISTS " + model["table"] + " (" + join(cols, ", ") + ")"
+
+# Migration plan old -> new: added columns only (safe, additive).
+# Removed/changed columns are reported, never auto-dropped.
+export fn web_migration(old_model, new_model):
+    let statements = []
+    let warnings = []
+    for field in new_model["fields"]:
+        let exists = false
+        for old in old_model["fields"]:
+            if old["name"] == field["name"]:
+                exists = true
+                if old["type"] != field["type"]:
+                    warnings = append(warnings, "type changed: " + field["name"])
+        if not exists:
+            statements = append(statements, "ALTER TABLE " + new_model["table"] + " ADD COLUMN " + web_column_sql(field))
+    for old in old_model["fields"]:
+        let exists = false
+        for field in new_model["fields"]:
+            if field["name"] == old["name"]:
+                exists = true
+        if not exists:
+            warnings = append(warnings, "column removed (not dropped): " + old["name"])
+    return {"statements": statements, "warnings": warnings}
+
+# Parameterized query builders: values always bound with ? params,
+# identifiers validated against the model. Returns {sql, params}.
+export fn web_insert(model, values):
+    let cols = []
+    let marks = []
+    let params = []
+    for field in model["fields"]:
+        for k in keys(values):
+            if k == field["name"]:
+                cols = append(cols, field["name"])
+                marks = append(marks, "?")
+                params = append(params, values[k])
+    return {"sql": "INSERT INTO " + model["table"] + " (" + join(cols, ", ") + ") VALUES (" + join(marks, ", ") + ")", "params": params}
+
+export fn web_select(model, where):
+    let clauses = []
+    let params = []
+    for field in model["fields"]:
+        for k in keys(where):
+            if k == field["name"]:
+                clauses = append(clauses, field["name"] + " = ?")
+                params = append(params, where[k])
+    let sql = "SELECT * FROM " + model["table"]
+    if len(clauses) > 0:
+        sql = sql + " WHERE " + join(clauses, " AND ")
+    return {"sql": sql + " ORDER BY id", "params": params}
+
+export fn web_update(model, id, values):
+    let sets = []
+    let params = []
+    for field in model["fields"]:
+        for k in keys(values):
+            if k == field["name"]:
+                sets = append(sets, field["name"] + " = ?")
+                params = append(params, values[k])
+    params = append(params, id)
+    return {"sql": "UPDATE " + model["table"] + " SET " + join(sets, ", ") + " WHERE id = ?", "params": params}
+
+export fn web_delete(model, id):
+    return {"sql": "DELETE FROM " + model["table"] + " WHERE id = ?", "params": [id]}
+
+# ---------- auth / sessions / csrf ----------
+# Iterated SHA-256 with per-user salt. Honest limit: not bcrypt/
+# argon2; swap when a password-hash builtin lands (DESIGN.md).
+export fn web_password_hash(password, salt):
+    let out = salt + ":" + password
+    let i = 0
+    while i < 10000:
+        out = sha256(out)
+        i = i + 1
+    return salt + "$" + out
+
+export fn web_password_verify(password, stored):
+    let parts = split(stored, "$")
+    if len(parts) != 2:
+        return false
+    return web_password_hash(password, parts[0]) == stored
+
+export fn web_session_token(secret, user, expiry):
+    let payload = user + "." + str(expiry)
+    return payload + "." + hmac_sha256(secret, payload)
+
+export fn web_session_verify(secret, token, now):
+    let parts = split(token, ".")
+    if len(parts) != 3:
+        return {"valid": false, "user": ""}
+    let payload = parts[0] + "." + parts[1]
+    if hmac_sha256(secret, payload) != parts[2]:
+        return {"valid": false, "user": ""}
+    if web_to_int(parts[1]) < now:
+        return {"valid": false, "user": ""}
+    return {"valid": true, "user": parts[0]}
+
+export fn web_csrf_token(secret, session):
+    return hmac_sha256(secret, "csrf:" + session)
+
+export fn web_csrf_verify(secret, session, token):
+    return web_csrf_token(secret, session) == token
+
+# Middleware factory: cookie "session" must verify, else 302 /login.
+export fn web_login_required(secret, now):
+    fn guard(request):
+        let cookie = ""
+        for k in keys(request["headers"]):
+            if k == "cookie":
+                cookie = request["headers"][k]
+        for part in split(cookie, ";"):
+            let item = trim(part)
+            if starts_with(item, "session="):
+                let result = web_session_verify(secret, substring(item, 8, len(item)), now)
+                if result["valid"]:
+                    request["user"] = result["user"]
+                    return request
+        return web_redirect("/login")
+    return guard
+
+# ---------- admin (auto CRUD pages from a model) ----------
+export fn web_admin_list_html(model, rows):
+    let out = "<h1>" + web_escape(model["table"]) + "</h1><table><tr><th>id</th>"
+    for field in model["fields"]:
+        out = out + "<th>" + web_escape(field["name"]) + "</th>"
+    out = out + "</tr>"
+    for row in rows:
+        out = out + "<tr><td>" + web_escape(str(row["id"])) + "</td>"
+        for field in model["fields"]:
+            let value = ""
+            for k in keys(row):
+                if k == field["name"]:
+                    value = str(row[k])
+            out = out + "<td>" + web_escape(value) + "</td>"
+        out = out + "</tr>"
+    return out + "</table>"
+
+export fn web_admin_form_fields(model):
+    let fields = []
+    for field in model["fields"]:
+        let form_type = "text"
+        if field["type"] == "int":
+            form_type = "int"
+        elif field["type"] == "bool":
+            form_type = "bool"
+        fields = append(fields, {"name": field["name"], "type": form_type, "required": field["required"], "min": 0, "max": 0})
+    return fields
+
+# ---------- v2.1: own Screen syntax (not {% %}, not {{ }}) ----------
+# Zepa's own template directives - deliberately not Django/Jinja
+# {% %} and not mustache-style blocks:
+#   @{post.title}            escaped output, dotted path only
+#   @raw{post.body_html}     explicit unescaped output
+#   @for post in posts       loop (header ends at newline)
+#       <li>@{post.title}</li>
+#   @endfor
+#   @if post.published ... @else ... @endif
+#   @layout main             first line of a screen (web_screen)
+#   @slot title ... @endslot named slot; layout uses @yield title
+#   @yield                   layout placeholder for page content
+# No arbitrary code: expressions are dotted paths only, checked by
+# web_template_check. Legacy {{key}} still renders (flat keys).
+# Other @words (@media in CSS, emails) are left untouched.
+
+fn web_index_of(text, needle, start):
+    let i = start
+    while i + len(needle) <= len(text):
+        if substring(text, i, i + len(needle)) == needle:
+            return i
+        i = i + 1
+    return 0 - 1
+
+fn web_lookup(values, path):
+    let current = values
+    for part in split(trim(path), "."):
+        let found = false
+        if current == "":
+            return ""
+        if web_is_int(part):
+            let idx = web_to_int(part)
+            if idx >= 0 and idx < len(current):
+                current = current[idx]
+                found = true
+        else:
+            for k in keys(current):
+                if k == part:
+                    current = current[k]
+                    found = true
+        if not found:
+            return ""
+    return current
+
+fn web_truthy(value):
+    if value == false or value == "" or value == 0 or value == []:
+        return false
+    return true
+
+fn web_expr_ok(expr):
+    # Dotted path only: letters, digits, underscore, dots.
+    if expr == "":
+        return false
+    let i = 0
+    while i < len(expr):
+        let code = codepoints(substring(expr, i, i + 1))[0]
+        let ok = code == 95 or code == 46 or (code >= 48 and code <= 57) or (code >= 65 and code <= 90) or (code >= 97 and code <= 122)
+        if not ok:
+            return false
+        i = i + 1
+    return true
+
+fn web_cond_ok(cond, values):
+    let text = trim(cond)
+    if starts_with(text, "not "):
+        return not web_truthy(web_lookup(values, substring(text, 4, len(text))))
+    let eq = web_index_of(text, " == ", 0)
+    if eq >= 0:
+        let lhs = str(web_lookup(values, substring(text, 0, eq)))
+        let rhs = trim(substring(text, eq + 4, len(text)))
+        if starts_with(rhs, "\"") and ends_with(rhs, "\""):
+            rhs = substring(rhs, 1, len(rhs) - 1)
+        return lhs == rhs
+    let ne = web_index_of(text, " != ", 0)
+    if ne >= 0:
+        let lhs2 = str(web_lookup(values, substring(text, 0, ne)))
+        let rhs2 = trim(substring(text, ne + 4, len(text)))
+        if starts_with(rhs2, "\"") and ends_with(rhs2, "\""):
+            rhs2 = substring(rhs2, 1, len(rhs2) - 1)
+        return lhs2 != rhs2
+    return web_truthy(web_lookup(values, text))
+
+# Find matching close marker balancing nested opens.
+# Returns {inner: text before close, rest: text after close} or
+# {inner: "", rest: ""} with found=false when unbalanced.
+fn web_extract_block(text, open_marker, close_marker):
+    let depth = 1
+    let i = 0
+    while i < len(text):
+        let next_open = web_index_of(text, open_marker, i)
+        let next_close = web_index_of(text, close_marker, i)
+        if next_close < 0:
+            return {"found": false, "inner": "", "rest": ""}
+        if next_open >= 0 and next_open < next_close:
+            depth = depth + 1
+            i = next_open + len(open_marker)
+        else:
+            depth = depth - 1
+            if depth == 0:
+                return {"found": true, "inner": substring(text, 0, next_close), "rest": substring(text, next_close + len(close_marker), len(text))}
+            i = next_close + len(close_marker)
+    return {"found": false, "inner": "", "rest": ""}
+
+fn web_copy_values(values):
+    let out = {}
+    for k in keys(values):
+        out[k] = values[k]
+    return out
+
+fn web_render_block(text, values):
+    let out = ""
+    let rest = text
+    while len(rest) > 0:
+        # Earliest directive among the four openers.
+        let pos = 0 - 1
+        let kind = ""
+        for marker in ["@raw{", "@{", "@for ", "@if "]:
+            let at = web_index_of(rest, marker, 0)
+            if at >= 0 and (pos < 0 or at < pos):
+                pos = at
+                kind = marker
+        if pos < 0:
+            return out + web_render(rest, values)
+        out = out + web_render(substring(rest, 0, pos), values)
+        rest = substring(rest, pos, len(rest))
+        if kind == "@{" or kind == "@raw{":
+            let close = web_index_of(rest, "}", 0)
+            if close < 0:
+                raise "web: unclosed @{ in screen"
+            let expr = trim(substring(rest, len(kind), close))
+            if not web_expr_ok(expr):
+                raise "web: screen expression must be a dotted path: " + expr
+            let value = str(web_lookup(values, expr))
+            if kind == "@{":
+                value = web_escape(value)
+            else:
+                value = web_sanitize_html(value)
+            out = out + value
+            rest = substring(rest, close + 1, len(rest))
+        elif kind == "@for ":
+            let nl = web_index_of(rest, "\n", 0)
+            if nl < 0:
+                raise "web: @for header must end with a newline"
+            let header = split(trim(substring(rest, 0, nl)), " ")
+            # header: [@for, item, in, path] (empty parts dropped)
+            let parts = []
+            for piece in header:
+                if piece != "":
+                    parts = append(parts, piece)
+            if len(parts) != 4 or parts[2] != "in":
+                raise "web: @for syntax is: @for item in items"
+            let body = substring(rest, nl + 1, len(rest))
+            let block = web_extract_block(body, "@for ", "@endfor")
+            if not block["found"]:
+                raise "web: @for without @endfor"
+            let items = web_lookup(values, parts[3])
+            let index = 0
+            if items != "":
+                for item in items:
+                    let scoped = web_copy_values(values)
+                    scoped[parts[1]] = item
+                    scoped["loop_index"] = index
+                    out = out + web_render_block(block["inner"], scoped)
+                    index = index + 1
+            rest = block["rest"]
+            if starts_with(rest, "\n"):
+                rest = substring(rest, 1, len(rest))
+        else:
+            let nl2 = web_index_of(rest, "\n", 0)
+            if nl2 < 0:
+                raise "web: @if header must end with a newline"
+            let cond = trim(substring(rest, 4, nl2))
+            let body2 = substring(rest, nl2 + 1, len(rest))
+            let block2 = web_extract_block(body2, "@if ", "@endif")
+            if not block2["found"]:
+                raise "web: @if without @endif"
+            # Top-level @else inside the block, if any.
+            let inner = block2["inner"]
+            let else_at = 0 - 1
+            let depth = 0
+            let scan = 0
+            while scan < len(inner):
+                let n_if = web_index_of(inner, "@if ", scan)
+                let n_end = web_index_of(inner, "@endif", scan)
+                let n_else = web_index_of(inner, "@else", scan)
+                if n_else >= 0 and depth == 0 and (n_if < 0 or n_else < n_if) and (n_end < 0 or n_else < n_end):
+                    else_at = n_else
+                    scan = len(inner)
+                elif n_if >= 0 and (n_end < 0 or n_if < n_end):
+                    depth = depth + 1
+                    scan = n_if + 4
+                elif n_end >= 0:
+                    depth = depth - 1
+                    scan = n_end + 6
+                else:
+                    scan = len(inner)
+            let chosen = inner
+            if else_at >= 0:
+                if web_cond_ok(cond, values):
+                    chosen = substring(inner, 0, else_at)
+                else:
+                    chosen = substring(inner, else_at + 5, len(inner))
+                    if starts_with(chosen, "\n"):
+                        chosen = substring(chosen, 1, len(chosen))
+            elif not web_cond_ok(cond, values):
+                chosen = ""
+            out = out + web_render_block(chosen, values)
+            rest = block2["rest"]
+            if starts_with(rest, "\n"):
+                rest = substring(rest, 1, len(rest))
+    return out
+
+# Render a screen (own @ syntax + legacy {{key}}).
+export fn web_screen_render(text, values):
+    return web_render_block(text, values)
+
+# Screen with layout: page may start with "@layout name" (name is
+# informational; caller passes the layout text) and define
+# @slot name ... @endslot blocks. Layout uses @yield for the page
+# content and @yield name for slots. Without @layout, layout is
+# ignored and the page renders alone.
+export fn web_screen(page, layout, values):
+    let text = page
+    if not starts_with(trim(text), "@layout"):
+        return web_render_block(text, values)
+    let nl = web_index_of(text, "\n", 0)
+    if nl < 0:
+        raise "web: @layout must be on its own first line"
+    text = substring(text, nl + 1, len(text))
+    # @block/@endblock are slot aliases (distinct end tag, v2.2).
+    text = replace(text, "@endblock", "@endslot")
+    text = replace(text, "@block ", "@slot ")
+    let slots = {}
+    let content = ""
+    let rest = text
+    while len(rest) > 0:
+        let at = web_index_of(rest, "@slot ", 0)
+        if at < 0:
+            content = content + rest
+            rest = ""
+        else:
+            content = content + substring(rest, 0, at)
+            let after = substring(rest, at + 6, len(rest))
+            let nl2 = web_index_of(after, "\n", 0)
+            if nl2 < 0:
+                raise "web: @slot header must end with a newline"
+            let slot_name = trim(substring(after, 0, nl2))
+            let block = web_extract_block(substring(after, nl2 + 1, len(after)), "@slot ", "@endslot")
+            if not block["found"]:
+                raise "web: @slot without @endslot"
+            slots[slot_name] = trim(web_render_block(block["inner"], values))
+            rest = block["rest"]
+            if starts_with(rest, "\n"):
+                rest = substring(rest, 1, len(rest))
+    let rendered_content = web_render_block(content, values)
+    # Fill layout yields first (slot HTML is already rendered/escaped
+    # at its own @{ } points), then render layout expressions.
+    let out = layout
+    for name in keys(slots):
+        out = replace(out, "@yield " + name, slots[name])
+    out = replace(out, "@yield", rendered_content)
+    return web_render_block(out, values)
+
+# Static screen check for `zepa web check`: balanced directives,
+# dotted-path expressions only. Returns list of error strings.
+export fn web_template_check(text):
+    let errors = []
+    for pair in [["@for ", "@endfor"], ["@if ", "@endif"], ["@slot ", "@endslot"], ["@block ", "@endblock"]]:
+        let opens = 0
+        let closes = 0
+        let i = 0
+        while true:
+            let at = web_index_of(text, pair[0], i)
+            if at < 0:
+                break
+            opens = opens + 1
+            i = at + len(pair[0])
+        i = 0
+        while true:
+            let at2 = web_index_of(text, pair[1], i)
+            if at2 < 0:
+                break
+            closes = closes + 1
+            i = at2 + len(pair[1])
+        if opens != closes:
+            errors = append(errors, "unbalanced " + trim(pair[0]) + "/" + pair[1] + ": " + str(opens) + " open, " + str(closes) + " close")
+    let bare = 0
+    while true:
+        let at_end = web_index_of(text, "@end", bare)
+        if at_end < 0:
+            break
+        let after = substring(text, at_end + 4, at_end + 5)
+        if after == "" or after == "\n" or after == " ":
+            errors = append(errors, "bare @end is not allowed; use @endfor/@endif/@endblock/@endslot")
+            break
+        bare = at_end + 4
+    # Quote rule (v2.3): string literals are quoted, identifiers
+    # are not. @layout main / @slot title (identifiers, no quotes),
+    # @include "partials/nav" / @url "post_detail" (strings, quotes).
+    for directive in ["@layout", "@slot", "@block", "@yield"]:
+        let q = 0
+        while true:
+            let at_q = web_index_of(text, directive + " \"", q)
+            if at_q < 0:
+                break
+            errors = append(errors, directive + " takes an identifier without quotes")
+            q = at_q + len(directive)
+    let inc = 0
+    while true:
+        let at_inc = web_index_of(text, "@include ", inc)
+        if at_inc < 0:
+            break
+        if substring(text, at_inc + 9, at_inc + 10) != "\"":
+            errors = append(errors, "@include takes a quoted path: @include \"partials/nav\"")
+        inc = at_inc + 9
+    let j = 0
+    while true:
+        let at3 = web_index_of(text, "@{", j)
+        let at4 = web_index_of(text, "@raw{", j)
+        let start = at3
+        let skip = 2
+        if at4 >= 0 and (at3 < 0 or at4 < at3):
+            start = at4
+            skip = 5
+        if start < 0:
+            break
+        let close = web_index_of(text, "}", start)
+        if close < 0:
+            errors = append(errors, "unclosed @{")
+            break
+        let expr = trim(substring(text, start + skip, close))
+        if not web_expr_ok(expr):
+            errors = append(errors, "screen expression must be a dotted path: " + expr)
+        j = close + 1
+    return errors
+
+# ---------- v2.1: Shape with field-level expose ----------
+# One declaration, explicit surfaces, per-field control:
+#   shape = web_shape("posts", fields, ["admin", "api", "form", "spa"], {
+#       "readonly": ["created_at"], "hide_from_api": ["published"],
+#       "api_write": ["title", "body"], "guard": "login",
+#       "admin_search": ["title"]})
+# Defaults: every field visible/editable on exposed surfaces, then
+# the overrides above narrow it. Nothing is exposed unless listed.
+
+fn web_opt(options, key, fallback):
+    for k in keys(options):
+        if k == key:
+            return options[k]
+    return fallback
+
+fn web_in_list(items, value):
+    for item in items:
+        if item == value:
+            return true
+    return false
+
+# Extended field: opts may carry max, default, index, ref, auto.
+export fn web_field_ex(name, field_type, required, unique, options):
+    let on_delete = web_opt(options, "on_delete", "restrict")
+    return {"name": name, "type": field_type, "required": required, "unique": unique, "max": web_opt(options, "max", 0), "default": web_opt(options, "default", ""), "index": web_opt(options, "index", false), "ref": web_opt(options, "ref", ""), "auto": web_opt(options, "auto", false), "on_delete": on_delete, "sanitize": web_opt(options, "sanitize", field_type == "html")}
+
+export fn web_shape(table, fields, expose, options):
+    let model = web_model(table, fields)
+    model["expose"] = expose
+    model["readonly"] = web_opt(options, "readonly", [])
+    model["hide_from_api"] = web_opt(options, "hide_from_api", [])
+    model["api_write"] = web_opt(options, "api_write", [])
+    model["guard"] = web_opt(options, "guard", "")
+    model["admin_search"] = web_opt(options, "admin_search", [])
+    model["api_where"] = web_opt(options, "api_where", {})
+    model["server_set"] = web_opt(options, "server_set", [])
+    return model
+
+export fn web_exposed(shape, surface):
+    return web_in_list(web_opt(shape, "expose", []), surface)
+
+# Fields visible on a surface. API hides hide_from_api fields;
+# admin/form see everything (readonly still shown, not editable).
+export fn web_visible_fields(shape, surface):
+    let out = []
+    for field in shape["fields"]:
+        if (surface == "api" or surface == "spa") and web_in_list(web_opt(shape, "hide_from_api", []), field["name"]):
+            continue
+        out = append(out, field)
+    return out
+
+# Fields writable on a surface. API: api_write list when given,
+# else visible minus readonly. Form/admin: minus readonly.
+# Auto fields (created_at) are never writable.
+export fn web_editable_fields(shape, surface):
+    let out = []
+    let api_write = web_opt(shape, "api_write", [])
+    for field in web_visible_fields(shape, surface):
+        if web_in_list(web_opt(shape, "readonly", []), field["name"]):
+            continue
+        if web_opt(field, "auto", false):
+            continue
+        if web_in_list(web_opt(shape, "server_set", []), field["name"]):
+            continue
+        if (surface == "api" or surface == "spa") and len(api_write) > 0 and not web_in_list(api_write, field["name"]):
+            continue
+        out = append(out, field)
+    return out
+
+# Row -> public API dict: id + visible fields only. Draft/hidden
+# fields cannot leak through JSON by accident.
+export fn web_api_view(shape, row):
+    let out = {}
+    for k in keys(row):
+        if k == "id":
+            out["id"] = row[k]
+    for field in web_visible_fields(shape, "api"):
+        for k in keys(row):
+            if k == field["name"]:
+                out[field["name"]] = row[k]
+    return out
+
+# Incoming data -> writable subset only (mass-assignment guard):
+# readonly, hidden, auto and unknown keys are dropped.
+export fn web_write_filter(shape, surface, data):
+    let out = {}
+    for field in web_editable_fields(shape, surface):
+        for k in keys(data):
+            if k == field["name"]:
+                out[field["name"]] = data[k]
+    return out
+
+# Form fields for a shape surface (editable only), validate-ready.
+export fn web_shape_form_fields(shape, surface):
+    let fields = []
+    for field in web_editable_fields(shape, surface):
+        let form_type = "text"
+        if field["type"] == "int" or field["type"] == "ref":
+            form_type = "int"
+        elif field["type"] == "bool":
+            form_type = "bool"
+        fields = append(fields, {"name": field["name"], "type": form_type, "required": field["required"], "min": 0, "max": web_opt(field, "max", 0)})
+    return fields
+
+# Index DDL for fields marked index (safe migration statements).
+export fn web_index_ddl(shape):
+    let out = []
+    for field in shape["fields"]:
+        if web_opt(field, "index", false):
+            out = append(out, "CREATE INDEX IF NOT EXISTS idx_" + shape["table"] + "_" + field["name"] + " ON " + shape["table"] + " (" + field["name"] + ")")
+    return out
+
+# ---------- v2.1: guard factories ----------
+# CSRF guard for browser POSTs only - attach per route. Accepts
+# the form field "csrf" (@csrf hidden field) OR the X-CSRF-TOKEN
+# header (Inertia XHR visits send the shared csrf_token prop this
+# way). Bearer-token API routes use the token guard instead and
+# never need CSRF.
+export fn web_csrf_guard(secret):
+    fn check(request):
+        if request["method"] == "GET":
+            return request
+        let session = ""
+        for k in keys(request["headers"]):
+            if k == "cookie":
+                for part in split(request["headers"][k], ";"):
+                    let item = trim(part)
+                    if starts_with(item, "session="):
+                        session = substring(item, 8, len(item))
+        let data = web_form_data(request)
+        let sent = ""
+        for k in keys(data):
+            if k == "csrf":
+                sent = data[k]
+        if sent == "":
+            sent = web_header(request, "x-csrf-token")
+        if session != "" and web_csrf_verify(secret, session, sent):
+            return request
+        return web_response(403, "CSRF check failed", "text/plain; charset=utf-8")
+    return web_guard("csrf", check)
+
+# Bearer token guard for API routes (no CSRF needed there).
+export fn web_token_guard(expected):
+    fn check(request):
+        for k in keys(request["headers"]):
+            if k == "authorization" and request["headers"][k] == "Bearer " + expected:
+                return request
+        return web_api_error(401, "unauthorized", "Bearer token required")
+    return web_guard("token", check)
+
+export fn web_login_guard(secret, now):
+    return web_guard("login", web_login_required(secret, now))
+
+# Session cookie: HttpOnly + SameSite=Lax always, Secure in prod.
+export fn web_session_cookie(token, secure):
+    let out = "session=" + token + "; Path=/; HttpOnly; SameSite=Lax"
+    if secure:
+        out = out + "; Secure"
+    return out
+
+# ---------- v2.1: API envelope ----------
+export fn web_api_error(status, code, message):
+    let r = web_response(status, json({"error": {"code": code, "message": message}}), "application/json")
+    return r
+
+export fn web_api_page(items, next_cursor):
+    return web_json_response({"data": items, "next_cursor": next_cursor})
+
+# ---------- v2.1: routes / check / test (command prep) ----------
+fn web_guard_name(guard):
+    for k in keys(guard):
+        if k == "name":
+            return guard[k]
+    return "fn"
+
+# Resolved route table for `zepa web routes`: manual routes are the
+# only routes today; when auto CRUD lands it lists after manual
+# (manual always wins) and conflicts become check errors.
+export fn web_routes_table(routes):
+    let lines = []
+    for route in routes:
+        let names = []
+        for guard in route["guards"]:
+            names = append(names, web_guard_name(guard))
+        let line = route["method"] + " " + route["pattern"] + " -> " + route["name"]
+        if len(names) > 0:
+            line = line + " guard [" + join(names, ", ") + "]"
+        lines = append(lines, line)
+    return lines
+
+# Static check for `zepa web check` (no server, no run):
+# duplicate routes/names, bad param types, unknown guards, shape
+# expose/field references, screen directive balance/expressions.
+# templates: map name -> screen text. Returns {ok, errors}.
+export fn web_check(routes, shapes, templates):
+    let errors = []
+    let seen_routes = []
+    let seen_names = []
+    for route in routes:
+        let key = route["method"] + " " + route["pattern"]
+        if web_in_list(seen_routes, key):
+            errors = append(errors, "duplicate route: " + key)
+        seen_routes = append(seen_routes, key)
+        if web_in_list(seen_names, route["name"]):
+            errors = append(errors, "duplicate route name: " + route["name"])
+        seen_names = append(seen_names, route["name"])
+        for seg in web_segments(route["pattern"]):
+            if starts_with(seg, ":"):
+                let spec = split(substring(seg, 1, len(seg)), ":")
+                if len(spec) >= 2 and spec[1] != "int" and spec[1] != "text":
+                    errors = append(errors, "unknown param type in " + route["pattern"] + ": " + spec[1])
+        for guard in route["guards"]:
+            let name = web_guard_name(guard)
+            if not web_in_list(["login", "csrf", "token", "security_headers", "cors"], name):
+                errors = append(errors, "unknown guard '" + name + "' on " + key)
+    for shape in shapes:
+        for surface in web_opt(shape, "expose", []):
+            if not web_in_list(["admin", "api", "form", "spa"], surface):
+                errors = append(errors, "shape " + shape["table"] + ": unknown expose surface " + surface)
+        let field_names = []
+        for field in shape["fields"]:
+            field_names = append(field_names, field["name"])
+        for key in ["readonly", "hide_from_api", "api_write", "admin_search"]:
+            for name in web_opt(shape, key, []):
+                if not web_in_list(field_names, name):
+                    errors = append(errors, "shape " + shape["table"] + ": " + key + " names unknown field " + name)
+        for name in web_opt(shape, "api_write", []):
+            if web_in_list(web_opt(shape, "hide_from_api", []), name):
+                errors = append(errors, "shape " + shape["table"] + ": api_write field is hidden from api: " + name)
+            if web_in_list(web_opt(shape, "readonly", []), name):
+                errors = append(errors, "shape " + shape["table"] + ": api_write field is readonly: " + name)
+        for key2 in ["server_set"]:
+            for name2 in web_opt(shape, key2, []):
+                if not web_in_list(field_names, name2):
+                    errors = append(errors, "shape " + shape["table"] + ": server_set names unknown field " + name2)
+                if web_in_list(web_opt(shape, "api_write", []), name2):
+                    errors = append(errors, "shape " + shape["table"] + ": server_set field must not be in api_write: " + name2)
+                if web_in_list(web_opt(shape, "readonly", []), name2):
+                    errors = append(errors, "shape " + shape["table"] + ": server_set field must not be readonly: " + name2)
+        for field2 in shape["fields"]:
+            if web_opt(field2, "ref", "") != "" and not web_in_list(["restrict", "cascade", "set_null", "set_default"], web_opt(field2, "on_delete", "restrict")):
+                errors = append(errors, "shape " + shape["table"] + ": invalid on_delete for " + field2["name"] + ": " + web_opt(field2, "on_delete", ""))
+            if field2["type"] == "html" and not web_opt(field2, "sanitize", false):
+                errors = append(errors, "shape " + shape["table"] + ": html field must sanitize: " + field2["name"])
+        for where_key in keys(web_opt(shape, "api_where", {})):
+            if not web_in_list(field_names, where_key):
+                errors = append(errors, "shape " + shape["table"] + ": api_where names unknown field " + where_key)
+    let html_fields = []
+    for shape2 in shapes:
+        for field3 in shape2["fields"]:
+            if field3["type"] == "html":
+                html_fields = append(html_fields, field3["name"])
+    # Auto CRUD conflict (v2.3): expose: api already generates
+    # GET/POST /api/v1/<table> + GET /api/v1/<table>/:id:int, so a
+    # manual route with the same method+pattern is a check error,
+    # not a silent override. Custom actions use their own path
+    # (e.g. POST /api/v1/posts/:id:int/publish).
+    for shape3 in shapes:
+        for spec in web_auto_route_specs(shape3):
+            for route2 in routes:
+                if route2["method"] == spec["method"] and route2["pattern"] == spec["pattern"]:
+                    errors = append(errors, "manual route " + spec["method"] + " " + spec["pattern"] + " conflicts with auto CRUD from expose: api on " + shape3["table"] + " (use a custom path)")
+    let warnings = []
+    for name in keys(templates):
+        for warning in web_template_warnings(templates[name]):
+            warnings = append(warnings, "screen " + name + ": " + warning)
+        for raw_expr in web_raw_exprs(templates[name]):
+            let raw_parts = split(raw_expr, ".")
+            if not web_in_list(html_fields, raw_parts[len(raw_parts) - 1]):
+                errors = append(errors, "screen " + name + ": @raw{" + raw_expr + "} is only allowed for html fields")
+        for problem in web_template_check(templates[name]):
+            errors = append(errors, "screen " + name + ": " + problem)
+    return {"ok": len(errors) == 0, "errors": errors, "warnings": warnings}
+
+# Test client for `zepa web test`: dispatch without a server.
+# client(method, path, query, headers, body) -> response map.
+export fn web_test_client(routes, middleware):
+    fn client(method, path, query, headers, body):
+        return web_dispatch(routes, middleware, web_request(method, path, query, headers, body))
+    return client
+
+# ---------- v2.1: migration tiers + ship gate ----------
+# Safe: add table/column/index. Review: rename candidate, type
+# change, required/unique tightening. Blocked: drop (manual only).
+export fn web_migration_plan(old_shape, new_shape):
+    let safe = []
+    let review = []
+    let blocked = []
+    let removed = []
+    for old in old_shape["fields"]:
+        let exists = false
+        for field in new_shape["fields"]:
+            if field["name"] == old["name"]:
+                exists = true
+        if not exists:
+            removed = append(removed, old)
+    for field in new_shape["fields"]:
+        let old_field = ""
+        for old in old_shape["fields"]:
+            if old["name"] == field["name"]:
+                old_field = old
+        if old_field == "":
+            let rename_of = ""
+            for gone in removed:
+                if gone["type"] == field["type"]:
+                    rename_of = gone["name"]
+            if rename_of != "":
+                review = append(review, "rename? " + rename_of + " -> " + field["name"] + " (data move needs confirm)")
+            else:
+                safe = append(safe, "ALTER TABLE " + new_shape["table"] + " ADD COLUMN " + web_column_sql(field))
+        else:
+            if old_field["type"] != field["type"]:
+                review = append(review, "type changed: " + field["name"] + " " + old_field["type"] + " -> " + field["type"])
+            if not old_field["required"] and field["required"]:
+                review = append(review, "required tightened: " + field["name"] + " (existing NULL rows?)")
+            if not old_field["unique"] and field["unique"]:
+                review = append(review, "unique added: " + field["name"] + " (duplicate rows?)")
+            if web_opt(old_field, "max", 0) > 0 and web_opt(field, "max", 0) > 0 and web_opt(field, "max", 0) < web_opt(old_field, "max", 0):
+                review = append(review, "max tightened: " + field["name"] + " (longer rows exist?)")
+    for gone in removed:
+        blocked = append(blocked, "drop column " + gone["name"] + " (manual migration only, never auto)")
+    for statement in web_index_ddl(new_shape):
+        safe = append(safe, statement)
+    return {"safe": safe, "review": review, "blocked": blocked}
+
+# Ship gate for `zepa web ship`: fail closed on weak hashing,
+# debug mode, missing schema.lock, or a weak secret.
+# config: {debug, password_hash, schema_lock, secret}
+export fn web_ship_check(config):
+    let errors = []
+    if web_opt(config, "debug", false):
+        errors = append(errors, "debug is on")
+    let hashing = web_opt(config, "password_hash", "")
+    if hashing != "argon2id" and hashing != "bcrypt":
+        errors = append(errors, "password hashing must be argon2id or bcrypt (got: " + hashing + ")")
+    if not web_opt(config, "schema_lock", false):
+        errors = append(errors, "schema.lock missing (project root, version-controlled)")
+    if len(web_opt(config, "secret", "")) < 16:
+        errors = append(errors, "secret too short (16+ chars, from env in prod)")
+    return {"ok": len(errors) == 0, "errors": errors}
+
+# ---------- v2.2 patches ----------
+# 1. api_where is a ROW filter (hide_from_api only hides a field):
+#    draft rows never reach the public API list/detail.
+# 2. server_set fields come from session/token, never the body.
+# 3. @raw{field} only for html fields, output sanitized.
+# 4. Distinct end tags only (@endfor/@endif/@endblock/@endslot).
+# 5. expose: form = validation + field generation only (0.1.0);
+#    no auto form routes (manual action + web_shape_validate).
+# 6. ref on_delete defaults to restrict; Secure cookie prod only;
+#    login throttle in framework; token guard header-only.
+
+# Allowlist sanitizer (v2.3 freeze): only these tags survive -
+# p, br, b, i, em, strong, a, ul, ol, li, code, pre, blockquote.
+# Only these attributes survive: a[href] with http/https/mailto or
+# a same-site relative path, code[class] with plain class names.
+# Every other tag is stripped (its text stays, escaped markup does
+# not); script/style/svg/math and friends lose their contents too.
+# This replaces the old blocklist, which SVG/MathML and whitespace-
+# smuggled javascript: URLs could bypass. A host builtin sanitizer
+# is still preferred long-term; until then @raw{} stays html-only.
+fn web_sanitize_allowed_tag(name):
+    return web_in_list(["p", "br", "b", "i", "em", "strong", "a", "ul", "ol", "li", "code", "pre", "blockquote"], name)
+
+fn web_sanitize_drop_content_tag(name):
+    return web_in_list(["script", "style", "iframe", "object", "embed", "form", "svg", "math", "template", "noscript", "textarea", "title", "link", "meta", "base"], name)
+
+fn web_href_ok(value):
+    # Strip whitespace/control smuggling before the scheme check:
+    # " java\tscript:..." must not pass as a relative path.
+    let clean = ""
+    let i = 0
+    while i < len(value):
+        let ch = substring(value, i, i + 1)
+        let code = codepoints(ch)[0]
+        if code > 32 and code != 127:
+            clean = clean + ch
+        i = i + 1
+    let lowered = lower(clean)
+    if starts_with(lowered, "http://") or starts_with(lowered, "https://") or starts_with(lowered, "mailto:"):
+        return clean
+    if starts_with(clean, "//"):
+        return ""
+    if starts_with(clean, "/") or starts_with(clean, "#") or starts_with(clean, "?"):
+        return clean
+    return ""
+
+fn web_class_ok(value):
+    let i = 0
+    while i < len(value):
+        let code = codepoints(substring(value, i, i + 1))[0]
+        let ok = code == 32 or code == 45 or code == 95 or (code >= 48 and code <= 57) or (code >= 65 and code <= 90) or (code >= 97 and code <= 122)
+        if not ok:
+            return false
+        i = i + 1
+    return len(trim(value)) > 0
+
+# Parse attributes of one tag body (after the tag name) and keep
+# only the allowlisted ones for that tag.
+fn web_sanitize_attrs(tag, rest):
+    let out = ""
+    let i = 0
+    while i < len(rest):
+        while i < len(rest) and substring(rest, i, i + 1) == " ":
+            i = i + 1
+        if i >= len(rest) or substring(rest, i, i + 1) == "/":
+            return out
+        let name_start = i
+        while i < len(rest):
+            let ch = substring(rest, i, i + 1)
+            if ch == "=" or ch == " " or ch == "/":
+                break
+            i = i + 1
+        let attr = lower(substring(rest, name_start, i))
+        while i < len(rest) and substring(rest, i, i + 1) == " ":
+            i = i + 1
+        let value = ""
+        if i < len(rest) and substring(rest, i, i + 1) == "=":
+            i = i + 1
+            while i < len(rest) and substring(rest, i, i + 1) == " ":
+                i = i + 1
+            if i < len(rest) and (substring(rest, i, i + 1) == "\"" or substring(rest, i, i + 1) == "'"):
+                let quote = substring(rest, i, i + 1)
+                let close = web_index_of(rest, quote, i + 1)
+                if close < 0:
+                    value = substring(rest, i + 1, len(rest))
+                    i = len(rest)
+                else:
+                    value = substring(rest, i + 1, close)
+                    i = close + 1
+            else:
+                let value_start = i
+                while i < len(rest) and substring(rest, i, i + 1) != " ":
+                    i = i + 1
+                value = substring(rest, value_start, i)
+        if tag == "a" and attr == "href":
+            let href = web_href_ok(value)
+            if href != "":
+                out = out + " href=\"" + web_escape(href) + "\""
+        elif tag == "code" and attr == "class" and web_class_ok(value):
+            out = out + " class=\"" + web_escape(trim(value)) + "\""
+    return out
+
+export fn web_sanitize_html(text):
+    let out = ""
+    let i = 0
+    while i < len(text):
+        let lt = web_index_of(text, "<", i)
+        if lt < 0:
+            out = out + substring(text, i, len(text))
+            return out
+        out = out + substring(text, i, lt)
+        let gt = web_index_of(text, ">", lt)
+        if gt < 0:
+            out = out + web_escape(substring(text, lt, len(text)))
+            return out
+        let raw_inside = substring(text, lt + 1, gt)
+        # A tag starts immediately after <: "< b and c >" is text.
+        let first = substring(raw_inside, 0, 1)
+        let first_code = codepoints(first)[0]
+        let tag_start = (first_code >= 65 and first_code <= 90) or (first_code >= 97 and first_code <= 122) or first == "/"
+        if not tag_start:
+            out = out + "&lt;"
+            i = lt + 1
+            continue
+        let inside = trim(raw_inside)
+        let closing = starts_with(inside, "/")
+        if closing:
+            inside = trim(substring(inside, 1, len(inside)))
+        # Tag name: leading letters/digits only.
+        let j = 0
+        while j < len(inside):
+            let code = codepoints(substring(inside, j, j + 1))[0]
+            let ok = (code >= 48 and code <= 57) or (code >= 65 and code <= 90) or (code >= 97 and code <= 122)
+            if not ok:
+                break
+            j = j + 1
+        let name = lower(substring(inside, 0, j))
+        if name == "" or (codepoints(substring(name, 0, 1))[0] >= 48 and codepoints(substring(name, 0, 1))[0] <= 57):
+            # Not a tag at all ("a < b > c", comments): escape the <
+            # and keep scanning the rest as text.
+            out = out + "&lt;"
+            i = lt + 1
+            continue
+        let rest = substring(inside, j, len(inside))
+        if web_sanitize_drop_content_tag(name):
+            if closing:
+                i = gt + 1
+                continue
+            let lowered = lower(text)
+            let close_at = web_index_of(lowered, "</" + name, gt)
+            if close_at < 0:
+                return out
+            let close_gt = web_index_of(text, ">", close_at)
+            if close_gt < 0:
+                return out
+            i = close_gt + 1
+            continue
+        if not web_sanitize_allowed_tag(name):
+            i = gt + 1
+            continue
+        if name == "br":
+            out = out + "<br>"
+        elif closing:
+            out = out + "</" + name + ">"
+        else:
+            out = out + "<" + name + web_sanitize_attrs(name, rest) + ">"
+        i = gt + 1
+    return out
+
+export fn web_raw_exprs(text):
+    let out = []
+    let i = 0
+    while true:
+        let at = web_index_of(text, "@raw{", i)
+        if at < 0:
+            return out
+        let close = web_index_of(text, "}", at)
+        if close < 0:
+            return out
+        out = append(out, trim(substring(text, at + 5, close)))
+        i = close + 1
+
+export fn web_api_row_visible(shape, row):
+    let where = web_opt(shape, "api_where", {})
+    for k in keys(where):
+        let found = false
+        for rk in keys(row):
+            if rk == k:
+                found = true
+                if str(row[k]) != str(where[k]):
+                    return false
+        if not found:
+            return false
+    return true
+
+# Public API rows: row filter first, then field hiding.
+export fn web_api_rows(shape, rows):
+    let out = []
+    for row in rows:
+        if web_api_row_visible(shape, row):
+            out = append(out, web_api_view(shape, row))
+    return out
+
+# Parameterized SELECT for the public API (api_where bound as ?).
+export fn web_api_select(shape):
+    return web_select(shape, web_opt(shape, "api_where", {}))
+
+# server_set: values taken only from server_values (current user /
+# token), never from client data. Unknown server keys are dropped.
+export fn web_server_set_apply(shape, data, server_values):
+    let out = web_copy_values(data)
+    for name in web_opt(shape, "server_set", []):
+        for k in keys(server_values):
+            if k == name:
+                out[name] = server_values[k]
+    return out
+
+# Create payload: client-writable subset + server-set fields.
+# A client-sent author=999 can never survive this.
+export fn web_create_data(shape, surface, data, server_values):
+    return web_server_set_apply(shape, web_write_filter(shape, surface, data), server_values)
+
+# expose: form (0.1.0) = generated validation only. The action
+# stays manual; on errors re-render the screen with errors + old.
+export fn web_shape_validate(shape, data):
+    return web_form_validate(web_shape_form_fields(shape, "form"), web_write_filter(shape, "form", data))
+
+# Secure cookie: prod/https only. Dev http://127.0.0.1 must not set
+# Secure or the browser drops the session cookie. HttpOnly and
+# SameSite=Lax are always on.
+export fn web_session_cookie_for(token, mode):
+    return web_session_cookie(token, mode == "prod" or mode == "https")
+
+# Login throttle: 5 failures in 15 minutes locks the key for
+# 15 minutes. Pure state map {key: {failures, window_start,
+# locked_until}}; the app persists it (DB/cache) between requests.
+export fn web_login_throttle(state, key, success, now):
+    let entry = {"failures": 0, "window_start": now, "locked_until": 0}
+    for k in keys(state):
+        if k == key:
+            entry = state[k]
+    if entry["locked_until"] > now:
+        return {"state": state, "allowed": false, "locked_until": entry["locked_until"], "failures": entry["failures"]}
+    if success:
+        entry = {"failures": 0, "window_start": now, "locked_until": 0}
+        state[key] = entry
+        return {"state": state, "allowed": true, "locked_until": 0, "failures": 0}
+    if now - entry["window_start"] >= 900:
+        entry = {"failures": 0, "window_start": now, "locked_until": 0}
+    entry["failures"] = entry["failures"] + 1
+    if entry["failures"] >= 5:
+        entry["locked_until"] = now + 900
+    state[key] = entry
+    return {"state": state, "allowed": entry["locked_until"] <= now, "locked_until": entry["locked_until"], "failures": entry["failures"]}
+
+# Test-client login helpers: session cookie + CSRF value without
+# hand-rolling them in every auth test.
+export fn web_test_login_headers(secret, user, expiry):
+    return {"cookie": "session=" + web_session_token(secret, user, expiry)}
+
+export fn web_test_csrf_value(secret, user, expiry):
+    return web_csrf_token(secret, web_session_token(secret, user, expiry))
+
+fn web_has_path(values, path):
+    let current = values
+    for part in split(trim(path), "."):
+        let found = false
+        if web_is_int(part):
+            let idx = web_to_int(part)
+            if idx >= 0 and idx < len(current):
+                current = current[idx]
+                found = true
+        else:
+            for k in keys(current):
+                if k == part:
+                    current = current[k]
+                    found = true
+        if not found:
+            return false
+    return true
+
+# Missing template variable: dev raises (file/line context is the
+# caller's screen name), prod renders empty.
+export fn web_screen_render_mode(text, values, mode):
+    if mode == "dev":
+        let i = 0
+        while true:
+            let at = web_index_of(text, "@{", i)
+            if at < 0:
+                break
+            let close = web_index_of(text, "}", at)
+            if close < 0:
+                break
+            let expr = trim(substring(text, at + 2, close))
+            # Loop variables are bound at render time; only check
+            # top-level names the caller was expected to pass.
+            let root = split(expr, ".")[0]
+            if not web_has_path(values, root):
+                raise "web: missing screen variable " + expr
+            i = close + 1
+    return web_screen_render(text, values)
+
+# Argon2id PHC string format, fixed from day one so stored hashes
+# never break: $argon2id$v=19$m=19456,t=2,p=1$<salt>$<hash>
+export fn web_argon2_phc(salt, hash):
+    return "$argon2id$v=19$m=19456,t=2,p=1$" + salt + "$" + hash
+
+export fn web_argon2_phc_ok(stored):
+    let parts = split(stored, "$")
+    if len(parts) != 6 or parts[1] != "argon2id" or parts[2] != "v=19":
+        return false
+    return contains(parts[3], "m=") and contains(parts[3], "t=") and contains(parts[3], "p=") and parts[4] != "" and parts[5] != ""
+
+# ---------- SPA frontend: React / Vue / Inertia / Vite ----------
+# Zepa Web stays the server (routing, auth, shapes, DB); React or
+# Vue owns the browser UI. The page protocol is Inertia-compatible
+# so the official @inertiajs/react and @inertiajs/vue3 adapters are
+# protocol-compatible by design (adapter verification pending:
+# clean-machine npm install + first visit + POST redirect test): first visit = HTML shell with data-page JSON, later
+# visits carry X-Inertia and get the page object as JSON. Vite is
+# the asset tool in both modes:
+#   dev  - Vite dev server (HMR) on dev_url; Zepa serves the HTML
+#          shell and proxies asset/HMR paths (web_dev_proxy decides,
+#          the future http_serve executes it).
+#   prod - `vite build` writes .vite/manifest.json; web_asset_tags
+#          emits hashed css/js + modulepreload from that manifest.
+# Everything here is pure (maps/text in, maps/text out): no socket,
+# no filesystem, no permissions. Serving/proxying itself still
+# waits for the http_serve builtin - this is the tested core.
+
+# framework: "react" | "vue" | "svelte" | "vanilla"
+# entry: Vite input, e.g. "src/main.jsx" / "src/main.ts"
+# options: mode ("dev"|"prod", default "prod"), dev_url, base
+# (public build path, default "/build/"), root (mount id, default
+# "app"), version (asset version for stale-client 409s), shared
+# (props merged into every page: auth user, flash, csrf_token...),
+# title (shell <title> default).
+export fn web_frontend(framework, entry, options):
+    let base = web_opt(options, "base", "/build/")
+    if not ends_with(base, "/"):
+        base = base + "/"
+    let dev_url = web_opt(options, "dev_url", "http://127.0.0.1:5173")
+    if ends_with(dev_url, "/"):
+        dev_url = substring(dev_url, 0, len(dev_url) - 1)
+    return {"framework": framework, "entry": entry, "mode": web_opt(options, "mode", "prod"), "dev_url": dev_url, "base": base, "root": web_opt(options, "root", "app"), "version": web_opt(options, "version", ""), "shared": web_opt(options, "shared", {}), "title": web_opt(options, "title", "Zepa Web")}
+
+export fn web_header(request, name):
+    let wanted = lower(name)
+    for k in keys(request["headers"]):
+        if lower(k) == wanted:
+            return request["headers"][k]
+    return ""
+
+# Inertia visit? (Also accepts the Zepa-native alias header so a
+# hand-rolled client is not forced to speak Inertia's name.)
+export fn web_is_inertia_request(request):
+    return lower(web_header(request, "x-inertia")) == "true" or lower(web_header(request, "x-zepa-page")) == "true"
+
+export fn web_is_page_request(request):
+    return web_is_inertia_request(request)
+
+# Lazy prop: evaluated only when the prop is actually sent, so a
+# partial reload that skips it never pays for the query. Wrap any
+# zero-arg fn: {"posts": web_lazy(fn(): return load_posts())} -
+# in practice pass a named fn.
+export fn web_lazy(load):
+    return {"__zepa_lazy": load}
+
+fn web_is_lazy(value):
+    # keys() raises on non-maps; lazy wrappers are maps, every
+    # other prop type (text/int/list/bool) is simply not lazy.
+    try:
+        for k in keys(value):
+            if k == "__zepa_lazy":
+                return true
+    except error:
+        return false
+    return false
+
+# Resolve props for sending: shared under page props (page wins),
+# lazy values called, partial-reload `only` filter applied.
+# "errors" always survives a partial filter (form errors must
+# never be silently dropped).
+export fn web_resolve_props(shared, props, only):
+    let merged = {}
+    for k in keys(shared):
+        merged[k] = shared[k]
+    for k in keys(props):
+        merged[k] = props[k]
+    let out = {}
+    for k in keys(merged):
+        if len(only) > 0 and not web_in_list(only, k) and k != "errors":
+            continue
+        let value = merged[k]
+        if web_is_lazy(value):
+            value = value["__zepa_lazy"]()
+        out[k] = value
+    return out
+
+# Shape rows as SPA props: same draft/field hiding as the API
+# (api_where row filter + hide_from_api), so a React/Vue page can
+# never receive a draft the API would not show. Requires the shape
+# to expose "api" or "spa".
+export fn web_shape_props(shape, rows):
+    return web_api_rows(shape, rows)
+
+export fn web_with_errors(props, errors):
+    let out = web_copy_values(props)
+    out["errors"] = errors
+    return out
+
+fn web_page_url(request):
+    let url = web_opt(request, "url", "")
+    if url != "":
+        return url
+    return request["path"]
+
+# The Inertia page object: {component, props, url, version}.
+export fn web_page_object(component, props, request, config):
+    let only = []
+    if web_header(request, "x-inertia-partial-component") == component:
+        let data = web_header(request, "x-inertia-partial-data")
+        if trim(data) != "":
+            for name in split(data, ","):
+                only = append(only, trim(name))
+    let resolved = web_resolve_props(web_opt(config, "shared", {}), props, only)
+    return {"component": component, "props": resolved, "url": web_page_url(request), "version": web_opt(config, "version", "")}
+
+# Vite manifest entry lookup. manifest is the parsed
+# .vite/manifest.json map (from_json of the file text).
+export fn web_manifest_entry(manifest, entry):
+    for k in keys(manifest):
+        if k == entry:
+            return manifest[k]
+    raise "web: vite manifest has no entry " + entry + " (run vite build, check build.rollupOptions.input)"
+
+fn web_asset_url(config, file):
+    if starts_with(file, "http://") or starts_with(file, "https://") or starts_with(file, "/"):
+        return file
+    return config["base"] + file
+
+# Asset tags for the HTML shell.
+# dev: Vite client (HMR) + entry module from the dev server, plus
+# the React refresh preamble @vitejs/plugin-react needs when a
+# backend (not Vite) serves the HTML.
+# prod: css links, modulepreload for imported chunks, entry script
+# - all hashed files from the manifest, under config base.
+export fn web_asset_tags(config, manifest):
+    if config["mode"] == "dev":
+        let tags = ""
+        if config["framework"] == "react":
+            tags = tags + "<script type=\"module\">import RefreshRuntime from \"" + config["dev_url"] + "/@react-refresh\"; RefreshRuntime.injectIntoGlobalHook(window); window.$RefreshReg$ = () => {}; window.$RefreshSig$ = () => (type) => type; window.__vite_plugin_react_preamble_installed__ = true;</script>\n"
+        tags = tags + "<script type=\"module\" src=\"" + web_escape(config["dev_url"] + "/@vite/client") + "\"></script>\n"
+        tags = tags + "<script type=\"module\" src=\"" + web_escape(config["dev_url"] + "/" + config["entry"]) + "\"></script>"
+        return tags
+    let entry = web_manifest_entry(manifest, config["entry"])
+    let tags = ""
+    for css in web_opt(entry, "css", []):
+        tags = tags + "<link rel=\"stylesheet\" href=\"" + web_escape(web_asset_url(config, css)) + "\">\n"
+    for imported in web_opt(entry, "imports", []):
+        let chunk = web_manifest_entry(manifest, imported)
+        for css2 in web_opt(chunk, "css", []):
+            tags = tags + "<link rel=\"stylesheet\" href=\"" + web_escape(web_asset_url(config, css2)) + "\">\n"
+        tags = tags + "<link rel=\"modulepreload\" href=\"" + web_escape(web_asset_url(config, chunk["file"])) + "\">\n"
+    tags = tags + "<script type=\"module\" src=\"" + web_escape(web_asset_url(config, entry["file"])) + "\"></script>"
+    return tags
+
+# Render a SPA page from an action:
+#   return web_page("Posts/Index", {"posts": rows}, request, frontend, manifest)
+# Inertia visit -> JSON page object (X-Inertia + Vary headers).
+# First visit -> HTML shell: asset tags + mount div carrying the
+# page object in data-page (attribute-escaped JSON; the Inertia
+# adapter reads and hydrates it). Stale asset version on a GET
+# Inertia visit -> 409 + X-Inertia-Location (full reload), per
+# the Inertia protocol.
+export fn web_page(component, props, request, config, manifest):
+    let page = web_page_object(component, props, request, config)
+    if web_is_inertia_request(request):
+        let sent_version = web_header(request, "x-inertia-version")
+        if request["method"] == "GET" and sent_version != "" and sent_version != config["version"]:
+            let stale = web_response(409, "", "text/plain; charset=utf-8")
+            stale["headers"]["x-inertia-location"] = web_page_url(request)
+            return stale
+        let r = web_json_response(page)
+        r["headers"]["x-inertia"] = "true"
+        r["headers"]["vary"] = "X-Inertia"
+        return r
+    let title = web_opt(page["props"], "title", config["title"])
+    let shell = "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>" + web_escape(str(title)) + "</title>\n" + web_asset_tags(config, manifest) + "\n</head>\n<body>\n<div id=\"" + web_escape(config["root"]) + "\" data-page=\"" + web_escape(json(page)) + "\"></div>\n</body>\n</html>"
+    return web_html(shell)
+
+# Redirect after a form/page action: Inertia wants 303 after
+# PUT/PATCH/DELETE so the follow-up is a GET; 302 otherwise.
+export fn web_page_redirect(request, location):
+    let status = 302
+    if web_in_list(["PUT", "PATCH", "DELETE"], request["method"]):
+        status = 303
+    let r = web_response(status, "", "text/html; charset=utf-8")
+    r["headers"]["location"] = location
+    if web_is_inertia_request(request):
+        r["headers"]["x-inertia"] = "true"
+    return r
+
+# Dev-proxy decision for http_serve: which requests go to the Vite
+# dev server instead of Zepa actions. Asset/HMR paths only - page
+# and API routes always stay with Zepa (auth/session live there).
+# Returns {proxy, target, websocket, reason}.
+export fn web_dev_proxy(request, config):
+    let path = request["path"]
+    let upgrade = lower(web_header(request, "upgrade"))
+    if config["mode"] != "dev":
+        return {"proxy": false, "target": "", "websocket": false, "reason": "prod mode: built assets are static files"}
+    let prefixes = ["/@vite/", "/@fs/", "/@id/", "/@react-refresh", "/node_modules/", "/src/"]
+    for prefix in prefixes:
+        if starts_with(path, prefix):
+            return {"proxy": true, "target": config["dev_url"] + path, "websocket": upgrade == "websocket", "reason": "vite asset path " + prefix}
+    if path == "/" + config["entry"] or contains(path, ".hot-update."):
+        return {"proxy": true, "target": config["dev_url"] + path, "websocket": upgrade == "websocket", "reason": "vite entry/hmr update"}
+    if upgrade == "websocket" and contains(path, "vite"):
+        return {"proxy": true, "target": config["dev_url"] + path, "websocket": true, "reason": "vite hmr websocket"}
+    return {"proxy": false, "target": "", "websocket": false, "reason": "app route: handled by Zepa"}
+
+# vite.config.js text for the frontend folder. Two flows share it:
+# Zepa serves HTML + proxies assets (web_dev_proxy), or Vite serves
+# the SPA and proxies /api + auth paths to the Zepa backend.
+# Build emits the manifest web_asset_tags reads in prod.
+export fn web_vite_config(config, backend_url):
+    let plugin_import = ""
+    let plugin_use = ""
+    if config["framework"] == "react":
+        plugin_import = "import react from '@vitejs/plugin-react'\n"
+        plugin_use = "react(), "
+    elif config["framework"] == "vue":
+        plugin_import = "import vue from '@vitejs/plugin-vue'\n"
+        plugin_use = "vue(), "
+    elif config["framework"] == "svelte":
+        plugin_import = "import { svelte } from '@sveltejs/vite-plugin-svelte'\n"
+        plugin_use = "svelte(), "
+    let backend = backend_url
+    if ends_with(backend, "/"):
+        backend = substring(backend, 0, len(backend) - 1)
+    let out = "// Generated by Zepa Web (web_vite_config). Edit freely.\n"
+    out = out + "import { defineConfig } from 'vite'\n" + plugin_import
+    out = out + "export default defineConfig({\n"
+    out = out + "  plugins: [" + plugin_use + "],\n"
+    out = out + "  server: {\n    host: '127.0.0.1',\n    port: 5173,\n    strictPort: true,\n"
+    out = out + "    proxy: {\n      '/api': '" + backend + "',\n      '/login': '" + backend + "',\n      '/logout': '" + backend + "',\n    },\n  },\n"
+    out = out + "  build: {\n    manifest: true,\n    outDir: 'public/build',\n    emptyOutDir: true,\n"
+    out = out + "    rollupOptions: { input: '" + config["entry"] + "' },\n  },\n})\n"
+    return out
+
+# Static check for a frontend config (+ manifest in prod):
+# framework/entry/root/dev_url shape, manifest entry present.
+export fn web_frontend_check(config, manifest):
+    let errors = []
+    let warnings = []
+    if not web_in_list(["react", "vue", "svelte", "vanilla"], config["framework"]):
+        errors = append(errors, "unknown framework: " + config["framework"] + " (react/vue/svelte/vanilla)")
+    if trim(config["entry"]) == "":
+        errors = append(errors, "entry is empty (e.g. src/main.jsx)")
+    if not web_ident_ok(replace(config["root"], "-", "_")):
+        errors = append(errors, "root id is not a plain identifier: " + config["root"])
+    if config["mode"] == "dev" and not starts_with(config["dev_url"], "http"):
+        errors = append(errors, "dev_url must be http(s): " + config["dev_url"])
+    if config["mode"] == "prod":
+        let found = false
+        for k in keys(manifest):
+            if k == config["entry"]:
+                found = true
+        if not found:
+            errors = append(errors, "vite manifest missing entry " + config["entry"] + " (run vite build)")
+        if config["version"] == "":
+            warnings = append(warnings, "version is empty: stale clients will not get the 409 full-reload")
+    return {"ok": len(errors) == 0, "errors": errors, "warnings": warnings}
+
+# ---------- v2.3 freeze patches ----------
+# Design freeze (review 2026-12-29): no new surfaces until
+# http_serve + argon2id + blog MVP + Inertia npm verification.
+# "Implemented locally" != "verified" != "shipped" - docs keep
+# the three apart. Decisions implemented below:
+#  1. Auto CRUD routes are explicit specs; a manual route with
+#     the same method+pattern is a web_check error.
+#  2. Sanitize is an allowlist (above), not a blocklist.
+#  3. Static serving is in http_serve v1 scope: the pure core
+#     here (path guard, content type, cache, etag) is what the
+#     host executes over the embedded public/ files.
+#  4. Inertia wording: protocol-compatible by design, adapter
+#     verification pending. Vite dev/HMR is a 0.2 feature; the
+#     0.1.0 quick start is the @ screen blog only.
+#  5. CSRF guard accepts form field + X-CSRF-TOKEN header.
+#     CORS: same-origin by default, cross-origin opt-in only,
+#     never Allow-Origin: * on credentialed requests.
+#  6. Session = server-side SQLite row, cookie carries only the
+#     opaque id, login rotates, logout deletes, expiry 14 days.
+#  7. Template: @{} canonical; {{key}} legacy (deprecated
+#     warning in check now, removed in 0.3.0). Quote rule:
+#     strings quoted, identifiers unquoted.
+#  8. List pagination default limit 20, max 100, cursor
+#     envelope. Unbounded lists are never emitted.
+#  9. One model: a Web Shape compiles to the orm package model
+#     (web_shape_orm). Users learn one declaration, not two.
+# 10. Repo tag is the source of truth; the registry package is
+#     published from it by script, never hand-copied. Scaffold
+#     pins only versions that are live in the registry.
+
+# --- 1. auto CRUD route specs ---
+export fn web_auto_route_specs(shape):
+    if not web_exposed(shape, "api"):
+        return []
+    let base = "/api/v1/" + shape["table"]
+    return [{"method": "GET", "pattern": base, "name": shape["table"] + "-api-list", "auto": true}, {"method": "POST", "pattern": base, "name": shape["table"] + "-api-create", "auto": true}, {"method": "GET", "pattern": base + "/:id:int", "name": shape["table"] + "-api-detail", "auto": true}]
+
+# Resolved table: manual first, then auto (manual always wins;
+# exact duplicates are web_check errors, see above).
+export fn web_routes_table_all(routes, shapes):
+    let lines = web_routes_table(routes)
+    for shape in shapes:
+        for spec in web_auto_route_specs(shape):
+            lines = append(lines, spec["method"] + " " + spec["pattern"] + " -> " + spec["name"] + " (auto)")
+    return lines
+
+# --- 7. legacy template warnings ---
+export fn web_template_warnings(text):
+    let warnings = []
+    if contains(text, "{{"):
+        warnings = append(warnings, "{{key}} is legacy syntax; use @{key} (deprecated in 0.2.0, removed in 0.3.0)")
+    return warnings
+
+# --- 8. pagination (limit 20 default, 100 max, cursor) ---
+export fn web_page_limit(query):
+    let raw = web_opt(query, "limit", "")
+    if raw == "" or not web_is_int(str(raw)):
+        return 20
+    let limit = web_to_int(str(raw))
+    if limit < 1:
+        return 20
+    if limit > 100:
+        return 100
+    return limit
+
+# Rows must already be ordered (id ascending). Cursor = last id
+# of the previous page; only rows after it are considered.
+export fn web_paginate(rows, query):
+    let limit = web_page_limit(query)
+    let cursor = web_opt(query, "cursor", "")
+    let page = []
+    let more = false
+    for row in rows:
+        if cursor != "" and web_is_int(str(cursor)):
+            let row_id = web_opt(row, "id", 0)
+            if web_is_int(str(row_id)) and web_to_int(str(row_id)) <= web_to_int(str(cursor)):
+                continue
+        if len(page) < limit:
+            page = append(page, row)
+        else:
+            more = true
+    let next_cursor = ""
+    if more and len(page) > 0:
+        next_cursor = str(web_opt(page[len(page) - 1], "id", ""))
+    return {"data": page, "next_cursor": next_cursor, "limit": limit}
+
+# Auto API list: api_where row filter + field hiding + pagination
+# envelope {data, next_cursor}. Never an unbounded list.
+export fn web_api_list(shape, rows, query):
+    let paged = web_paginate(web_api_rows(shape, rows), query)
+    return web_api_page(paged["data"], paged["next_cursor"])
+
+# Admin list page data (drafts visible to admins, still bounded).
+export fn web_admin_page(shape, rows, query):
+    let paged = web_paginate(rows, query)
+    paged["total"] = len(rows)
+    return paged
+
+# Parameterized page SELECT: api_where + id > cursor, LIMIT bound.
+export fn web_api_select_page(shape, query):
+    let base = web_api_select(shape)
+    let sql = base["sql"]
+    let params = base["params"]
+    let cursor = web_opt(query, "cursor", "")
+    if cursor != "" and web_is_int(str(cursor)):
+        if contains(sql, "WHERE"):
+            sql = replace(sql, " ORDER BY id", " AND id > ? ORDER BY id")
+        else:
+            sql = replace(sql, " ORDER BY id", " WHERE id > ? ORDER BY id")
+        params = append(params, web_to_int(str(cursor)))
+    sql = sql + " LIMIT ?"
+    params = append(params, web_page_limit(query) + 1)
+    return {"sql": sql, "params": params}
+
+# --- 5. CORS: same-origin default, opt-in cross-origin ---
+# options: {origins: ["https://app.example"], credentials: bool,
+#           methods: [...], headers: [...], max_age: seconds}
+# No Origin header, or an Origin matching the Host, is same-origin
+# and needs no CORS headers at all. Cross-origin is allowed only
+# for exact allowlisted origins. "*" is allowed only without
+# credentials; credentialed + "*" is a check error and the header
+# is never emitted (browsers reject it, and it would leak anyway).
+export fn web_cors_check(options):
+    let errors = []
+    let origins = web_opt(options, "origins", [])
+    if web_opt(options, "credentials", false) and web_in_list(origins, "*"):
+        errors = append(errors, "cors: Allow-Origin * must never be used with credentials; list exact origins")
+    for origin in origins:
+        if origin != "*" and not starts_with(origin, "http://") and not starts_with(origin, "https://"):
+            errors = append(errors, "cors: origin must be http(s)://host[:port]: " + origin)
+    return {"ok": len(errors) == 0, "errors": errors}
+
+fn web_origin_host(origin):
+    let rest = origin
+    if starts_with(rest, "http://"):
+        rest = substring(rest, 7, len(rest))
+    elif starts_with(rest, "https://"):
+        rest = substring(rest, 8, len(rest))
+    let slash = web_index_of(rest, "/", 0)
+    if slash >= 0:
+        rest = substring(rest, 0, slash)
+    return lower(rest)
+
+export fn web_cors_decision(request, options):
+    let origin = web_header(request, "origin")
+    if origin == "":
+        return {"allowed": true, "same_origin": true, "headers": {}}
+    let host = lower(web_header(request, "host"))
+    if host != "" and web_origin_host(origin) == host:
+        return {"allowed": true, "same_origin": true, "headers": {}}
+    let origins = web_opt(options, "origins", [])
+    let credentials = web_opt(options, "credentials", false)
+    let allow = ""
+    if web_in_list(origins, origin):
+        allow = origin
+    elif web_in_list(origins, "*") and not credentials:
+        allow = "*"
+    if allow == "":
+        return {"allowed": false, "same_origin": false, "headers": {"vary": "Origin"}}
+    let headers = {"access-control-allow-origin": allow, "vary": "Origin"}
+    if credentials:
+        headers["access-control-allow-credentials"] = "true"
+    return {"allowed": true, "same_origin": false, "headers": headers}
+
+# Preflight (OPTIONS + Access-Control-Request-Method). Returns a
+# response map, or "" when this is not a preflight request.
+export fn web_cors_preflight(request, options):
+    if request["method"] != "OPTIONS":
+        return ""
+    if web_header(request, "access-control-request-method") == "":
+        return ""
+    let decision = web_cors_decision(request, options)
+    if not decision["allowed"]:
+        return web_api_error(403, "cors_forbidden", "Origin is not allowed")
+    let r = web_response(204, "", "text/plain; charset=utf-8")
+    for name in keys(decision["headers"]):
+        r["headers"][name] = decision["headers"][name]
+    if not decision["same_origin"]:
+        let methods = web_opt(options, "methods", ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"])
+        let headers = web_opt(options, "headers", ["content-type", "authorization", "x-csrf-token", "x-inertia", "x-inertia-version", "x-inertia-partial-component", "x-inertia-partial-data"])
+        r["headers"]["access-control-allow-methods"] = join(methods, ", ")
+        r["headers"]["access-control-allow-headers"] = join(headers, ", ")
+        r["headers"]["access-control-max-age"] = str(web_opt(options, "max_age", 600))
+    return r
+
+# Middleware form (handles preflight before routing, stashes
+# allowed headers for web_dispatch to merge) and per-route guard
+# form (same decision, named "cors" for web_check/routes).
+export fn web_cors(options):
+    fn middleware(request):
+        let preflight = web_cors_preflight(request, options)
+        if preflight != "":
+            return preflight
+        let decision = web_cors_decision(request, options)
+        if not decision["allowed"]:
+            return web_api_error(403, "cors_forbidden", "Origin is not allowed")
+        request["cors_headers"] = decision["headers"]
+        return request
+    return middleware
+
+export fn web_cors_guard(options):
+    return web_guard("cors", web_cors(options))
+
+# --- 6. server-side sessions (SQLite row, opaque cookie id) ---
+# The cookie carries only the opaque session id; the row stores
+# sha256(id) so a database leak does not hand out live sessions.
+# Login rotates the id (fixation defence), logout deletes the
+# row, expiry is 14 days. The id itself must come from a CSPRNG
+# (host builtin pending - caller supplies 32+ chars for now; the
+# length floor is enforced here, randomness quality is not
+# something this pure core can prove).
+export fn web_sessions_ddl():
+    return "CREATE TABLE IF NOT EXISTS sessions (id_hash TEXT PRIMARY KEY, user_id TEXT NOT NULL, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, data TEXT NOT NULL DEFAULT '{}')"
+
+export fn web_session_id_hash(session_id):
+    return sha256(session_id)
+
+export fn web_session_create(user, now, session_id):
+    if len(session_id) < 32:
+        raise "web: session id must be 32+ chars from a CSPRNG"
+    let expires = now + 1209600
+    return {"id": session_id, "id_hash": web_session_id_hash(session_id), "user": user, "created_at": now, "expires_at": expires, "sql": "INSERT INTO sessions (id_hash, user_id, created_at, expires_at, data) VALUES (?, ?, ?, ?, ?)", "params": [web_session_id_hash(session_id), user, now, expires, "{}"]}
+
+export fn web_session_lookup(session_id, now):
+    return {"sql": "SELECT user_id, expires_at, data FROM sessions WHERE id_hash = ? AND expires_at > ?", "params": [web_session_id_hash(session_id), now]}
+
+export fn web_session_user_from_row(row, now):
+    if row == "" or len(keys(row)) == 0:
+        return ""
+    if web_opt(row, "expires_at", 0) <= now:
+        return ""
+    return web_opt(row, "user_id", "")
+
+# Login: delete the pre-login row, insert a fresh id. The old id
+# (possibly attacker-planted) can never become the logged-in one.
+export fn web_session_rotate(old_id, user, now, new_id):
+    let created = web_session_create(user, now, new_id)
+    created["delete_sql"] = "DELETE FROM sessions WHERE id_hash = ?"
+    created["delete_params"] = [web_session_id_hash(old_id)]
+    return created
+
+export fn web_session_invalidate(session_id):
+    return {"sql": "DELETE FROM sessions WHERE id_hash = ?", "params": [web_session_id_hash(session_id)]}
+
+export fn web_session_id_cookie(session_id, mode):
+    let out = "session=" + session_id + "; Path=/; HttpOnly; SameSite=Lax; Max-Age=1209600"
+    if mode == "prod" or mode == "https":
+        out = out + "; Secure"
+    return out
+
+export fn web_session_logout_cookie(mode):
+    let out = "session=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0"
+    if mode == "prod" or mode == "https":
+        out = out + "; Secure"
+    return out
+
+# --- 3. static files (http_serve v1 scope, pure core) ---
+# files: map of embedded public/ path -> body text, e.g.
+# {"/css/app.css": "...", "/build/assets/main-abc12345.js": "..."}.
+# The host reads public/ at ship time; this core decides.
+export fn web_content_type(path):
+    let lowered = lower(path)
+    if ends_with(lowered, ".html"):
+        return "text/html; charset=utf-8"
+    if ends_with(lowered, ".css"):
+        return "text/css; charset=utf-8"
+    if ends_with(lowered, ".js") or ends_with(lowered, ".mjs"):
+        return "text/javascript; charset=utf-8"
+    if ends_with(lowered, ".json"):
+        return "application/json"
+    if ends_with(lowered, ".svg"):
+        return "image/svg+xml"
+    if ends_with(lowered, ".png"):
+        return "image/png"
+    if ends_with(lowered, ".jpg") or ends_with(lowered, ".jpeg"):
+        return "image/jpeg"
+    if ends_with(lowered, ".gif"):
+        return "image/gif"
+    if ends_with(lowered, ".webp"):
+        return "image/webp"
+    if ends_with(lowered, ".ico"):
+        return "image/x-icon"
+    if ends_with(lowered, ".woff2"):
+        return "font/woff2"
+    if ends_with(lowered, ".txt"):
+        return "text/plain; charset=utf-8"
+    return "application/octet-stream"
+
+# Hashed build asset (name-<hash>.ext / name.<hash>.ext, hash 8+
+# alphanumerics) may be cached forever; everything else revalidates.
+fn web_static_hashed(path):
+    let parts = split(path, "/")
+    let name = parts[len(parts) - 1]
+    let dot = web_index_of(name, ".", 0)
+    if dot < 0:
+        return false
+    let stem = substring(name, 0, dot)
+    let dash = 0 - 1
+    let i = 0
+    while i < len(stem):
+        if substring(stem, i, i + 1) == "-" or substring(stem, i, i + 1) == ".":
+            dash = i
+        i = i + 1
+    if dash < 0:
+        return false
+    let hash = substring(stem, dash + 1, len(stem))
+    if len(hash) < 8:
+        return false
+    let j = 0
+    while j < len(hash):
+        let code = codepoints(substring(hash, j, j + 1))[0]
+        let ok = (code >= 48 and code <= 57) or (code >= 65 and code <= 90) or (code >= 97 and code <= 122)
+        if not ok:
+            return false
+        j = j + 1
+    return true
+
+# Normalize a request path for static lookup. Returns "" for
+# anything that tries to leave public/ (.., backslash, encoded
+# traversal, NUL): the caller answers 404, never a hint.
+export fn web_static_path(path):
+    let decoded = url_decode(path)
+    if contains(decoded, "\\"):
+        return ""
+    let parts = []
+    for seg in split(decoded, "/"):
+        if seg == "" or seg == ".":
+            continue
+        if seg == "..":
+            return ""
+        parts = append(parts, seg)
+    if len(parts) == 0:
+        return ""
+    return "/" + join(parts, "/")
+
+export fn web_static_serve(request, files):
+    if request["method"] != "GET" and request["method"] != "HEAD":
+        return web_method_not_allowed(["GET", "HEAD"])
+    let path = web_static_path(request["path"])
+    if path == "":
+        return web_not_found()
+    let body = ""
+    let found = false
+    for k in keys(files):
+        if k == path:
+            body = files[k]
+            found = true
+    if not found:
+        return web_not_found()
+    let etag = "\"" + substring(sha256(body), 0, 16) + "\""
+    if web_header(request, "if-none-match") == etag:
+        let cached = web_response(304, "", web_content_type(path))
+        cached["headers"]["etag"] = etag
+        return cached
+    let r = web_response(200, body, web_content_type(path))
+    if request["method"] == "HEAD":
+        r["body"] = ""
+    r["headers"]["etag"] = etag
+    if web_static_hashed(path):
+        r["headers"]["cache-control"] = "public, max-age=31536000, immutable"
+    elif ends_with(lower(path), ".html"):
+        r["headers"]["cache-control"] = "no-cache"
+    else:
+        r["headers"]["cache-control"] = "public, max-age=3600"
+    return r
+
+# --- 9. Shape compiles to the orm package model (one model) ---
+# The returned map is exactly orm_model(name, table, fields,
+# relations) output shape, so orm_create_table_sql / orm_query /
+# orm_migration_diff accept it unchanged. The user writes one
+# Shape; there is no second Model to learn.
+fn web_orm_kind(field):
+    if field["type"] == "int" or field["type"] == "ref":
+        return "integer"
+    if field["type"] == "bool":
+        return "boolean"
+    if field["type"] == "real":
+        return "real"
+    if field["type"] == "datetime" or field["type"] == "date":
+        return field["type"]
+    return "text"
+
+export fn web_shape_orm(shape, name):
+    let fields = [{"name": "id", "kind": "integer", "primary_key": true, "autoincrement": true, "nullable": false, "unique": false}]
+    let relations = []
+    for field in shape["fields"]:
+        fields = append(fields, {"name": field["name"], "kind": web_orm_kind(field), "primary_key": false, "autoincrement": false, "nullable": not field["required"], "unique": field["unique"]})
+        let ref = web_opt(field, "ref", "")
+        if ref != "":
+            # orm_model rejects a relation name that clashes with
+            # a field name: author_id -> author, author -> author_ref.
+            let rel_name = field["name"] + "_ref"
+            if ends_with(field["name"], "_id"):
+                rel_name = substring(field["name"], 0, len(field["name"]) - 3)
+            relations = append(relations, {"kind": "belongs_to", "name": rel_name, "target_table": web_ref_table(ref), "foreign_key": field["name"], "target_key": "id"})
+    return {"name": name, "table": shape["table"], "fields": fields, "relations": relations}

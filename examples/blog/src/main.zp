@@ -1,0 +1,36 @@
+# Starter blog - Zepa Web v2.1 (MVT: Shape/Action/Screen).
+# Run: zepa run src/main.zp   (serving waits for http_serve builtin)
+# Own screen syntax: @{ } @for @if @layout - not {% %}, not {{ }}.
+import "web"
+
+# expose: api auto CRUD is 0.2; the API action here is manual.
+let post_shape = web_shape("posts", [web_field_ex("title", "text", true, false, {"max": 120, "index": true}), web_field("body", "text", true, false), web_field("published", "bool", false, false)], ["admin", "form"], {"hide_from_api": ["published"], "api_write": ["title", "body"], "guard": "login"})
+let posts = [{"id": 1, "title": "Hello Zepa", "body": "First post", "published": true, "views": 10}]
+
+fn home(request):
+    let screen = "<h1>@{title}</h1><ul>\n@for post in posts\n<li>@{post.title}</li>\n@endfor</ul>"
+    return web_html(web_screen_render(screen, {"title": "Zepa Blog", "posts": posts}))
+
+fn post_detail(request):
+    for post in posts:
+        if post["id"] == request["params"]["id"]:
+            return web_html(web_screen_render("<h1>@{title}</h1><p>@{body}</p>", post))
+    return web_api_error(404, "not_found", "Post not found")
+
+fn api_posts(request):
+    let items = []
+    for post in posts:
+        items = append(items, web_api_view(post_shape, post))
+    return web_api_page(items, "")
+
+fn admin_posts(request):
+    return web_html(web_admin_list_html(post_shape, posts))
+
+let routes = [web_route("GET", "/", "home", home), web_route("GET", "/posts/:id:int", "post", post_detail), web_route("GET", "/api/v1/posts", "api-posts", api_posts), web_route("GET", "/admin/posts", "admin-posts", admin_posts)]
+
+say "migration DDL: " + web_ddl(post_shape)
+let home_response = web_dispatch(routes, [], web_request("GET", "/", "", {}, ""))
+say "GET / -> " + str(home_response["status"])
+say home_response["body"]
+let api_response = web_dispatch(routes, [], web_request("GET", "/api/v1/posts", "", {}, ""))
+say "GET /api/v1/posts -> " + api_response["body"]

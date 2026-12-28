@@ -1,0 +1,12 @@
+[package]
+name = "web"
+version = "0.1.0"
+main = "src/main.zp"
+description = "Zepa Web framework core: Shape/Action/Screen, routing, ORM/migrations, admin, auth/session/CSRF, templates, forms. Dispatch core; HTTP server builtin pending."
+license = "MIT"
+repository = "https://github.com/ZepaLang-Dev/zepa-web"
+authors = ["ZepaLang-Dev"]
+
+[dependencies]
+
+[permissions]

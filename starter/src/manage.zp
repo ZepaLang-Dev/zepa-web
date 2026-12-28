@@ -1,0 +1,83 @@
+# Starter CLI prep - `zepa web` commands (v2.1).
+# new/dev/ship wait for http_serve + CLI wiring; routes/check/test
+# work today on the dispatch core. No fake listening/applying.
+import "web"
+
+# expose: api auto CRUD is 0.2; the API action here is manual.
+let post_shape = web_shape("posts", [web_field_ex("title", "text", true, false, {"max": 120, "index": true}), web_field("body", "text", true, false), web_field("published", "bool", false, false)], ["admin", "form"], {"hide_from_api": ["published"], "api_write": ["title", "body"], "guard": "login"})
+
+fn home(request):
+    return web_html(web_screen_render("<h1>@{title}</h1>", {"title": "Zepa Blog"}))
+
+fn create_post(request):
+    return web_json_response({"created": true})
+
+let routes = [web_route("GET", "/", "home", home), web_route_guarded("POST", "/post", "create", create_post, [web_login_guard("dev-secret", 0), web_csrf_guard("dev-secret")]), web_route_guarded("POST", "/api/v1/posts/:id:int/publish", "api-publish", create_post, [web_token_guard("dev-token")])]
+let screens = {"home": "<h1>@{title}</h1>\n@for post in posts\n<li>@{post.title}</li>\n@endfor"}
+
+fn cmd_dev(port):
+    say "zepa web dev: http_serve builtin not in v2.13.0 yet - dispatch core only"
+    say "planned: http_serve(" + str(port) + ", app) on 127.0.0.1 + hot reload"
+    return 1
+
+fn cmd_migrate():
+    say "migrate plan (dry-run, safe tier):"
+    say web_ddl(post_shape)
+    for statement in web_index_ddl(post_shape):
+        say statement
+    return 0
+
+fn cmd_routes():
+    for line in web_routes_table_all(routes, [post_shape]):
+        say line
+    return 0
+
+fn cmd_check():
+    let result = web_check(routes, [post_shape], screens)
+    for warning in result["warnings"]:
+        say "warning: " + warning
+    if result["ok"]:
+        say "check ok: routes, shapes, screens"
+        return 0
+    for problem in result["errors"]:
+        say "error: " + problem
+    return 1
+
+fn cmd_test():
+    let client = web_test_client(routes, [])
+    let res = client("GET", "/", "", {}, "")
+    assert(res["status"] == 200, "home 200")
+    assert(contains(res["body"], "Zepa Blog"), "home body")
+    assert(client("POST", "/api/v1/posts/1/publish", "", {}, "")["status"] == 401, "api token guard")
+    say "web test: ok (dispatch, no server)"
+    return 0
+
+fn cmd_ship():
+    let gate = web_ship_check({"debug": true, "password_hash": "sha256", "schema_lock": false, "secret": "dev"})
+    for problem in gate["errors"]:
+        say "ship blocked: " + problem
+    return 1
+
+fn cmd_help():
+    say "usage: zepa web new|dev|check|routes|test|ship|migrate"
+    return 0
+
+fn manage(command):
+    if command == "dev":
+        return cmd_dev(8000)
+    if command == "migrate":
+        return cmd_migrate()
+    if command == "routes":
+        return cmd_routes()
+    if command == "check":
+        return cmd_check()
+    if command == "test":
+        return cmd_test()
+    if command == "ship":
+        return cmd_ship()
+    return cmd_help()
+
+say "manage routes -> " + str(manage("routes"))
+say "manage check -> " + str(manage("check"))
+say "manage test -> " + str(manage("test"))
+say "manage migrate -> " + str(manage("migrate"))
