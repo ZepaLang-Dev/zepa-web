@@ -6,4 +6,4 @@ description = "Django-like Zepa web starter: blog with models, admin, API."
 license = "MIT"
 
 [dependencies]
-web = "0.1.0"
+web = "0.2.0"

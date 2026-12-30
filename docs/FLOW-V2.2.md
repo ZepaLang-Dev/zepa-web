@@ -1,5 +1,15 @@
 # Zepa Web — v2.2 Patch (implemented, local)
 
+> **Status update (2026-12-31):** historical design document;
+> status claims below are superseded. Current: Zepa v2.14.0
+> Latest (Linux + Windows, macOS pending, `self_hosted=false`,
+> B4 partial Linux + Windows); `http_serve` on master for
+> v2.15, not in v2.14; registry 79 packages, `web` 0.2.0 live,
+> signing pending; dispatch core in v2.14; argon2id pending
+> (iterated SHA-256); SQLite runs, other DBs builder/protocol-
+> ready needing a TCP driver; Inertia verification pending.
+
+
 Source: user review `Zepa_Web___Flow_v2.1_Final...v2_4_gv5h.md`.
 All 9 decisions implemented in `packages/web/src/main.zp`
 (starter copy `starter/src/web.zp` synced), tests in

@@ -35,7 +35,7 @@ zepa add web          # registry package (0.2.0 live)
 cd starter && zepa run src/main.zp && zepa run src/manage.zp
 ```
 
-New project: `zepa new myapp --template web` (registry 79).
+New project: `zepa new myapp --template api` (bundled templates: hello/cli/api/library), then `zepa add web` (registry 79, web 0.2.0 live). There is no bundled `web` template.
 Commands `new/dev/ship` are framework CLI design; `dev/ship`
 wait for the v2.15 release containing `http_serve` (on master,
 not in v2.14).

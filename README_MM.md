@@ -16,27 +16,29 @@ flow/structure/နာမည်/template syntax က Zepa ကိုယ်ပို
 | Item | State |
 |---|---|
 | Core | Pure Zepa dispatch core (`src/main.zp`, permission မရှိ), zepa 2.13.0 test pass |
-| Registry | `web` 0.1.0 live (`zepa add web`), v2.1+v2.2+v2.3+SPA က 0.2.0 re-pack pending |
-| HTTP server | **`http_serve` builtin မရှိသေး** — clean-machine curl test မပြီးမချင်း runnable server မဟုတ်။ Design ပြီးပြီ, static-serving core implement ပြီးပြီ |
+| Registry | `web` 0.2.0 live (`zepa add web`); registry 79 packages, signing ကျန်သေး |
+| HTTP server | `http_serve` က master မှာ v2.15 အတွက် ရှိပြီး v2.14 ထဲ မပါ — v2.15 release မှာ clean-machine curl test မပြီးမချင်း v2.14 မှာ runnable server မဟုတ်။ Design ပြီးပြီ, static-serving core implement ပြီးပြီ |
 | Password hashing | Iterated SHA-256, argon2id/bcrypt မလာမချင်း ship gate fail |
 | Database | SQLite တကယ် run ရ, Postgres/MySQL/MongoDB/Redis builder-ready, driver tcp စောင့်နေဆဲ |
-| Frontend | Inertia protocol-compatible by design, **adapter verification pending**, Vite dev/HMR က 0.2 feature |
+| Frontend | Inertia protocol-compatible by design, **adapter verification ကျန်သေး**; Vite dev/HMR verification ကျန်သေး |
 
-Design က **v2.3 freeze** (docs/FLOW-V2.3.md): http_serve + static,
-argon2id, blog MVP, Inertia npm verification အစဉ်အတိုင်း
-မပြီးမချင်း surface အသစ် မပေါင်း။ Implemented locally !=
-verified != shipped။
+Design က **v2.3 freeze** (docs/FLOW-V2.3.md): http_serve + static
+(master မှာ v2.15 အတွက်၊ v2.14 ထဲ မပါ), argon2id, blog MVP,
+Inertia npm verification အစဉ်အတိုင်း မပြီးမချင်း surface
+အသစ် မပေါင်း။ Implemented locally != verified != shipped။
 
-## Quick start (0.1.0: @ screen blog)
+## Quick start (0.2.0: @ screen blog)
 
 ```sh
-zepa add web          # registry package (0.1.0 live)
+zepa add web          # registry package (0.2.0 live)
+# ဒါမှမဟုတ် ဒီ repo က starter dispatch demo run ပါ:
 cd starter && zepa run src/main.zp && zepa run src/manage.zp
 ```
 
-Command (planned CLI, dispatch core အခု):
-`zepa web new|dev|check|routes|test|ship` — check/routes/test က
-core မှာ အခု run ရ, dev/ship က `http_serve` စောင့်နေဆဲ။
+Project အသစ်: `zepa new myapp --template api` (bundled template များ: hello/cli/api/library), ပြီးရင် `zepa add web` (registry 79, web 0.2.0 live)။ Bundled `web` template မရှိပါ။
+`new/dev/ship` command တွေက framework CLI design ပါ;
+`dev/ship` က `http_serve` ပါတဲ့ v2.15 release ကို စောင့်ရမယ်
+(master မှာရှိ၊ v2.14 ထဲ မပါ)။
 
 ## Docs
 
@@ -45,7 +47,9 @@ core မှာ အခု run ရ, dev/ship က `http_serve` စောင့်�
 - Freeze patch: `docs/FLOW-V2.3.md`
 - React/Vue/Inertia/Vite: `docs/FRONTEND-INTEGRATION.md`
 - Server design: `docs/HTTP_SERVE.md`
+- Full docs: https://zepalang-dev.github.io/Zepa-Docs/web/
 - Docs site repo: ZepaLang-Dev/zepa-web-docs
+  (live: https://zepalang-dev.github.io/zepa-web-docs/site/)
 
 ## License
 

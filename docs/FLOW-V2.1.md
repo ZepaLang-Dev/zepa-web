@@ -1,5 +1,15 @@
 # Zepa Web — Flow v2.1 (implemented core, MVP scope)
 
+> **Status update (2026-12-31):** historical design document;
+> status claims below are superseded. Current: Zepa v2.14.0
+> Latest (Linux + Windows, macOS pending, `self_hosted=false`,
+> B4 partial Linux + Windows); `http_serve` on master for
+> v2.15, not in v2.14; registry 79 packages, `web` 0.2.0 live,
+> signing pending; dispatch core in v2.14; argon2id pending
+> (iterated SHA-256); SQLite runs, other DBs builder/protocol-
+> ready needing a TCP driver; Inertia verification pending.
+
+
 Status: v2.1 core implemented + test-passed in `packages/web`
 (dispatch core; `http_serve` builtin still pending — not a runnable
 server yet). Slogan: **"One declaration, explicit surfaces,
