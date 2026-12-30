@@ -16,51 +16,50 @@ flow, structure, names, and template syntax are Zepa's own.
 | Item | State |
 |---|---|
 | Core | Pure Zepa dispatch core (`src/main.zp`, no permissions), test-passed on zepa 2.13.0 |
-| Registry | `web` 0.1.0 live (`zepa add web`); v2.1+v2.2+v2.3+SPA re-pack as 0.2.0 pending |
-| HTTP server | **No `http_serve` builtin yet** — not a runnable server until the clean-machine curl test passes. Design finished, static-serving core implemented |
+| Registry | `web` 0.2.0 live (`zepa add web`); registry 79 |
+| HTTP server | `http_serve` is on master for v2.15 and is not in v2.14 — not a runnable server on v2.14 until the clean-machine curl test passes on the v2.15 release. Design finished, static-serving core implemented |
 | Password hashing | Iterated SHA-256; ship gate fails until argon2id/bcrypt |
 | Databases | SQLite runs for real; Postgres/MySQL/MongoDB/Redis builder-ready, drivers pending tcp |
-| Frontend | Inertia protocol-compatible by design, **adapter verification pending**; Vite dev/HMR is a 0.2 feature |
+| Frontend | Inertia protocol-compatible by design, **adapter verification pending**; Vite dev/HMR verification pending |
 
 Design is **frozen at v2.3** (docs/FLOW-V2.3.md): no new surfaces
-until http_serve + static, argon2id, blog MVP, and Inertia npm
-verification land in order. Implemented locally != verified
-!= shipped.
+until http_serve + static (on master for v2.15, not in v2.14),
+argon2id, blog MVP, and Inertia npm verification land in order.
+Implemented locally != verified != shipped.
 
-## Quick start (0.1.0: @ screen blog)
+## Quick start (0.2.0: @ screen blog)
 
 ```sh
-zepa add web          # registry package (0.1.0 live)
+zepa add web          # registry package (0.2.0 live)
 # or run the starter dispatch demo from this repo:
 cd starter && zepa run src/main.zp && zepa run src/manage.zp
 ```
 
+New project: `zepa new myapp --template web` (registry 79).
+Commands `new/dev/ship` are framework CLI design; `dev/ship`
+wait for the v2.15 release containing `http_serve` (on master,
+not in v2.14).
+
+## Shape / Action / Screen
+
 ```zepa
-import "web"
-# Shape: one declaration, explicit surfaces, per-field control
-let post_shape = web_shape("posts",
-    [web_field_ex("title", "text", true, false, {"max": 120}),
-     web_field("body", "text", true, false),
-     web_field("published", "bool", false, false)],
-    ["admin", "form"],
-    {"hide_from_api": ["published"], "api_where": {"published": true},
-     "api_write": ["title", "body"], "guard": "login"})
+shape Post {
+    title: string @label("Title") @max(200) @expose("public")
+    body: text @expose("public")
+    draft: bool @default(false) @expose("admin")
+}
+action blog_show(req, slug) { return render("blog/show", post) }
 ```
 
-Commands (planned CLI, dispatch core today):
-`zepa web new|dev|check|routes|test|ship` — check/routes/test
-run on the core now (`web_check`, `web_routes_table_all`,
-`web_test_client`); dev/ship wait for `http_serve`.
+Screen: `@layout('base') @section('content') {{ post.title }} @end`
+— escaped by default; `{{{ raw }}}` requires `@trusted`.
 
 ## Docs
 
-- Full flow EN/MM: `docs/FLOW-FINAL-DETAILED.md`,
-  `docs/FLOW-FINAL-DETAILED_MM.md`
-- Freeze patch: `docs/FLOW-V2.3.md`
-- React/Vue/Inertia/Vite: `docs/FRONTEND-INTEGRATION.md`
-- Server design: `docs/HTTP_SERVE.md`
-- Docs site repo: ZepaLang-Dev/zepa-web-docs
+- Design freeze: `docs/FLOW-V2.3.md`
+- Slice spec: `docs/SLICE.md`
+- Full docs: https://zepalang-dev.github.io/Zepa-Docs/web/
 
 ## License
 
-MIT. Topics: zepa, web-framework, mvt.
+MIT
