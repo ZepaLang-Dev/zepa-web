@@ -1,0 +1,127 @@
+--- a/src/main.zp	2026-12-28 18:31:17.397360142 +0000
++++ b/src/main.zp	2026-12-31 06:22:53.772423656 +0000
+@@ -1565,6 +1565,14 @@
+ # "errors" always survives a partial filter (form errors must
+ # never be silently dropped).
+ export fn web_resolve_props(shared, props, only):
++    return web_resolve_props_ex(shared, props, only, [])
++
++# Partial reloads come in two shapes (Inertia protocol):
++# only  = X-Inertia-Partial-Data   (send just these props)
++# except_names = X-Inertia-Partial-Except (send everything but these)
++# "errors" survives both filters, and a lazy prop excluded by
++# either filter is never evaluated.
++export fn web_resolve_props_ex(shared, props, only, except_names):
+     let merged = {}
+     for k in keys(shared):
+         merged[k] = shared[k]
+@@ -1574,6 +1582,8 @@
+     for k in keys(merged):
+         if len(only) > 0 and not web_in_list(only, k) and k != "errors":
+             continue
++        if web_in_list(except_names, k) and k != "errors":
++            continue
+         let value = merged[k]
+         if web_is_lazy(value):
+             value = value["__zepa_lazy"]()
+@@ -1596,17 +1606,28 @@
+     let url = web_opt(request, "url", "")
+     if url != "":
+         return url
++    # http_serve hands the raw query as query_string; the page
++    # object url must keep it or a filtered/paginated SPA page
++    # reloads (and shares) as the unfiltered URL.
++    let query = web_opt(request, "query_string", "")
++    if query != "":
++        return request["path"] + "?" + query
+     return request["path"]
+ 
+ # The Inertia page object: {component, props, url, version}.
+ export fn web_page_object(component, props, request, config):
+     let only = []
++    let except_names = []
+     if web_header(request, "x-inertia-partial-component") == component:
+         let data = web_header(request, "x-inertia-partial-data")
+         if trim(data) != "":
+             for name in split(data, ","):
+                 only = append(only, trim(name))
+-    let resolved = web_resolve_props(web_opt(config, "shared", {}), props, only)
++        let excluded = web_header(request, "x-inertia-partial-except")
++        if trim(excluded) != "":
++            for name in split(excluded, ","):
++                except_names = append(except_names, trim(name))
++    let resolved = web_resolve_props_ex(web_opt(config, "shared", {}), props, only, except_names)
+     return {"component": component, "props": resolved, "url": web_page_url(request), "version": web_opt(config, "version", "")}
+ 
+ # Vite manifest entry lookup. manifest is the parsed
+@@ -1674,7 +1695,16 @@
+ 
+ # Redirect after a form/page action: Inertia wants 303 after
+ # PUT/PATCH/DELETE so the follow-up is a GET; 302 otherwise.
++# An absolute (external) location cannot be followed by the
++# Inertia XHR visit: the protocol answer is 409 +
++# X-Inertia-Location, which makes the adapter do a full
++# browser navigation. A plain browser request just gets 302.
+ export fn web_page_redirect(request, location):
++    let external = starts_with(location, "http://") or starts_with(location, "https://") or starts_with(location, "//")
++    if external and web_is_inertia_request(request):
++        let gone = web_response(409, "", "text/plain; charset=utf-8")
++        gone["headers"]["x-inertia-location"] = location
++        return gone
+     let status = 302
+     if web_in_list(["PUT", "PATCH", "DELETE"], request["method"]):
+         status = 303
+@@ -1684,6 +1714,12 @@
+         r["headers"]["x-inertia"] = "true"
+     return r
+ 
++# Explicit external redirect (payment provider, OAuth, another
++# site). Same protocol handling as an absolute web_page_redirect
++# location; named so call sites say what they mean.
++export fn web_external_redirect(request, location):
++    return web_page_redirect(request, location)
++
+ # Dev-proxy decision for http_serve: which requests go to the Vite
+ # dev server instead of Zepa actions. Asset/HMR paths only - page
+ # and API routes always stay with Zepa (auth/session live there).
+@@ -1935,7 +1971,7 @@
+         r["headers"][name] = decision["headers"][name]
+     if not decision["same_origin"]:
+         let methods = web_opt(options, "methods", ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"])
+-        let headers = web_opt(options, "headers", ["content-type", "authorization", "x-csrf-token", "x-inertia", "x-inertia-version", "x-inertia-partial-component", "x-inertia-partial-data"])
++        let headers = web_opt(options, "headers", ["content-type", "authorization", "x-csrf-token", "x-inertia", "x-inertia-version", "x-inertia-partial-component", "x-inertia-partial-data", "x-inertia-partial-except"])
+         r["headers"]["access-control-allow-methods"] = join(methods, ", ")
+         r["headers"]["access-control-allow-headers"] = join(headers, ", ")
+         r["headers"]["access-control-max-age"] = str(web_opt(options, "max_age", 600))
+--- a/tests/main_test.zp	2026-12-28 18:30:28.181602638 +0000
++++ b/tests/main_test.zp	2026-12-31 06:22:24.417461218 +0000
+@@ -210,6 +210,29 @@
+ assert(len(web_shape_props(spa_shape, spa_posts)) == 1, "spa props draft filtered")
+ say "web spa/inertia/vite: all tests passed"
+ 
++# --- Inertia protocol completion (Dec 31 harness findings) ---
++# Partial-except: everything but the named props; errors survive;
++# an excluded lazy prop is never evaluated.
++fn load_boom():
++    raise "lazy prop must not run when excluded"
++let excepted = web_page_object("Posts/Index", {"posts": [1], "stats": web_lazy(load_boom), "errors": {"title": "required"}}, web_request("GET", "/posts", "page=2", {"x-inertia": "true", "x-inertia-partial-component": "Posts/Index", "x-inertia-partial-except": "stats, errors"}, ""), frontend)
++assert(len(excepted["props"]["posts"]) == 1, "partial-except keeps other props")
++assert(not contains(json(excepted["props"]), "\"stats\""), "partial-except drops named prop")
++assert(excepted["props"]["errors"]["title"] == "required", "errors survive partial-except")
++assert(excepted["props"]["auth"]["user"] == "smith", "shared props survive partial-except")
++# Page object url keeps the raw query string (http_serve shape).
++let queried = web_request("GET", "/posts", "page=2", {"x-inertia": "true"}, "")
++queried["query_string"] = "page=2&tag=mm"
++assert(web_page_object("Posts/Index", {}, queried, frontend)["url"] == "/posts?page=2&tag=mm", "page url keeps query string")
++# External redirect: Inertia visit -> 409 + X-Inertia-Location;
++# plain browser -> 302 Location; internal stays 302/303.
++let ext_visit = web_external_redirect(web_request("POST", "/pay", "", {"x-inertia": "true"}, ""), "https://pay.example/checkout")
++assert(ext_visit["status"] == 409 and ext_visit["headers"]["x-inertia-location"] == "https://pay.example/checkout", "external redirect inertia 409")
++let ext_plain = web_page_redirect(web_request("POST", "/pay", "", {}, ""), "https://pay.example/checkout")
++assert(ext_plain["status"] == 302 and ext_plain["headers"]["location"] == "https://pay.example/checkout", "external redirect browser 302")
++assert(web_page_redirect(web_request("POST", "/posts", "", {"x-inertia": "true"}, ""), "/posts")["status"] == 302, "internal inertia redirect stays 302")
++say "web inertia protocol completion: all tests passed"
++
+ # --- v2.3 freeze patches ---
+ # 1. auto CRUD conflict is a check error; custom path is fine
+ let conflict = web_check([web_route("POST", "/api/v1/posts", "create_api", save_post)], [post_shape], {})
