@@ -210,6 +210,29 @@ assert(web_check([], [spa_shape], {})["ok"], "spa expose surface valid")
 assert(len(web_shape_props(spa_shape, spa_posts)) == 1, "spa props draft filtered")
 say "web spa/inertia/vite: all tests passed"
 
+# --- Inertia protocol completion (Dec 31 harness findings) ---
+# Partial-except: everything but the named props; errors survive;
+# an excluded lazy prop is never evaluated.
+fn load_boom():
+    raise "lazy prop must not run when excluded"
+let excepted = web_page_object("Posts/Index", {"posts": [1], "stats": web_lazy(load_boom), "errors": {"title": "required"}}, web_request("GET", "/posts", "page=2", {"x-inertia": "true", "x-inertia-partial-component": "Posts/Index", "x-inertia-partial-except": "stats, errors"}, ""), frontend)
+assert(len(excepted["props"]["posts"]) == 1, "partial-except keeps other props")
+assert(not contains(json(excepted["props"]), "\"stats\""), "partial-except drops named prop")
+assert(excepted["props"]["errors"]["title"] == "required", "errors survive partial-except")
+assert(excepted["props"]["auth"]["user"] == "smith", "shared props survive partial-except")
+# Page object url keeps the raw query string (http_serve shape).
+let queried = web_request("GET", "/posts", "page=2", {"x-inertia": "true"}, "")
+queried["query_string"] = "page=2&tag=mm"
+assert(web_page_object("Posts/Index", {}, queried, frontend)["url"] == "/posts?page=2&tag=mm", "page url keeps query string")
+# External redirect: Inertia visit -> 409 + X-Inertia-Location;
+# plain browser -> 302 Location; internal stays 302/303.
+let ext_visit = web_external_redirect(web_request("POST", "/pay", "", {"x-inertia": "true"}, ""), "https://pay.example/checkout")
+assert(ext_visit["status"] == 409 and ext_visit["headers"]["x-inertia-location"] == "https://pay.example/checkout", "external redirect inertia 409")
+let ext_plain = web_page_redirect(web_request("POST", "/pay", "", {}, ""), "https://pay.example/checkout")
+assert(ext_plain["status"] == 302 and ext_plain["headers"]["location"] == "https://pay.example/checkout", "external redirect browser 302")
+assert(web_page_redirect(web_request("POST", "/posts", "", {"x-inertia": "true"}, ""), "/posts")["status"] == 302, "internal inertia redirect stays 302")
+say "web inertia protocol completion: all tests passed"
+
 # --- v2.3 freeze patches ---
 # 1. auto CRUD conflict is a check error; custom path is fine
 let conflict = web_check([web_route("POST", "/api/v1/posts", "create_api", save_post)], [post_shape], {})
