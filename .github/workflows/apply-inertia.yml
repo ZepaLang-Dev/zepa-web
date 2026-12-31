@@ -22,7 +22,7 @@ jobs:
           echo "HEAD $(git rev-parse HEAD)"
           for f in src/main.zp src/web.zp starter/src/web.zp examples/blog/src/web.zp; do [ -f "$f" ] && md5sum "$f" || echo "MISSING $f"; done
           pre_main=$(md5sum src/main.zp 2>/dev/null | cut -d' ' -f1)
-          pre_web=$(md5sum src/web.zp 2>/dev/null | cut -d' ' -f1)
+          pre_web=$(md5sum src/web.zp 2>/dev/null | cut -d' ' -f1) || true
           echo "pre_main=$pre_main pre_web=$pre_web"
           git apply --stat PATCH.diff
           git apply --check -v PATCH.diff || { echo "CONFLICT PATCH.diff"; exit 1; }
